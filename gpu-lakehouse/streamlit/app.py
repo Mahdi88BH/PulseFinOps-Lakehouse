@@ -43,8 +43,7 @@ fin_where, fin_params = where_clause(
 )
 fin_kpi = query(
     f"""
-    SELECT count(DISTINCT pod_name) AS pods,
-           round(sum(gpu_hours), 2) AS gpu_hours,
+    SELECT round(sum(gpu_hours), 2) AS gpu_hours,
            round(sum(cost_usd), 2) AS spend
     FROM {FIN}
     WHERE {combine(latest_snapshot(FIN), fin_where)}
@@ -52,27 +51,23 @@ fin_kpi = query(
     fin_params,
 )
 
-sil_where, sil_params = where_clause(
-    filters,
-    {"pod_phase", "gpu_constraint_type", "creation_time", "queue_wait_sec"},
-    date_col="creation_time",
-    epoch=True,
-)
-sil_kpi = query(
+total_pods = query(
+    f"SELECT COUNT(DISTINCT pod_name) AS total_pods FROM {SILVER_FCT}"
+).iloc[0]["total_pods"]
+
+avg_queue_wait = query(
     f"""
-    SELECT count(*) AS pods,
-           round(avg(queue_wait_sec), 1) AS avg_queue_wait_sec
+    SELECT AVG(queue_wait_sec) AS avg_queue_wait
     FROM {SILVER_FCT}
-    WHERE {sil_where}
-    """,
-    sil_params,
-)
+    WHERE queue_wait_sec IS NOT NULL
+    """
+).iloc[0]["avg_queue_wait"]
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total pods", fmt_int(sil_kpi.iloc[0]["pods"]))
+c1.metric("Total pods", fmt_int(total_pods))
 c2.metric("Total GPU-hours", fmt_num(fin_kpi.iloc[0]["gpu_hours"], 1))
 c3.metric("Total spend", fmt_usd(fin_kpi.iloc[0]["spend"]))
-c4.metric("Avg queue wait (s)", fmt_num(sil_kpi.iloc[0]["avg_queue_wait_sec"], 1))
+c4.metric("Avg queue wait (s)", fmt_num(avg_queue_wait, 1))
 
 st.caption(f"Last pipeline run: {last_run}")
 

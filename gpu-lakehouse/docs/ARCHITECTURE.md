@@ -70,6 +70,6 @@
 1. `fct_pods` has exactly one row per distinct pod (no pod→node fan-out).
 2. `bridge_pod_allowed_gpu_models` only contains `PINNED_SINGLE` + `MULTI_SPEC`
    pods with `num_gpu > 0` (never `ANY_GPU` / `CPU_ONLY` / `num_gpu = 0`).
-3. Per pod, `SUM(bridge.allowed_model_count) == fct_pods.allowed_model_count`.
+3. Per pod, `COUNT(bridge rows) == fct_pods.allowed_model_count`.
 4. FinOps no-double-count: per pod `SUM(share_factor) == 1.0`, so
    `SUM(cost_usd)` per pod equals its real cost (MULTI_SPEC splits 1/N).

@@ -10,14 +10,23 @@ if [[ -f "${ROOT}/.env" ]]; then
   set +a
 fi
 
-BASE="${NEXTCLOUD_URL:-http://localhost:${NEXTCLOUD_PORT:-8085}}"
+# Inside Compose, "nextcloud" resolves to the Nextcloud service and port 80 is
+# the container port; the host maps it to NEXTCLOUD_PORT (usually 8085).
+# Override NEXTCLOUD_URL when running this script outside the Compose network.
+BASE="${NEXTCLOUD_URL:-http://nextcloud:80}"
 USER="${NEXTCLOUD_ADMIN_USER:-admin}"
 PASS="${NEXTCLOUD_ADMIN_PASSWORD:-admin}"
 REMOTE="${NEXTCLOUD_REMOTE_DIR:-exports}"
 DAV="${BASE%/}/remote.php/dav/files/${USER}"
 
-echo "Waiting for Nextcloud at ${BASE} ..."
-for _ in $(seq 1 90); do
+if ! command -v curl >/dev/null 2>&1; then
+  echo "ERROR: curl is required for WebDAV sync" >&2
+  exit 1
+fi
+
+WAIT_SECONDS=300
+echo "Waiting for Nextcloud at ${BASE} (up to ${WAIT_SECONDS}s) ..."
+for _ in $(seq 1 $((WAIT_SECONDS / 2))); do
   if curl -sf "${BASE}/status.php" 2>/dev/null | grep -q '"installed":true'; then
     break
   fi
@@ -29,7 +38,8 @@ if ! curl -sf "${BASE}/status.php" 2>/dev/null | grep -q '"installed":true'; the
 fi
 
 mkcol() {
-  curl -s -u "${USER}:${PASS}" -X MKCOL "${DAV}/$1" >/dev/null || true
+  curl -s --retry 3 --retry-delay 2 -u "${USER}:${PASS}" \
+    -X MKCOL "${DAV}/$1" >/dev/null || true
 }
 
 for dir in "${REMOTE}" \
@@ -46,8 +56,8 @@ cd "${ROOT}/exports"
 count=0
 while IFS= read -r file; do
   rel="${file#./}"
-  curl -sf -u "${USER}:${PASS}" -T "${file}" "${DAV}/${REMOTE}/${rel}" \
-    >/dev/null
+  curl -sf --retry 3 --retry-delay 2 -u "${USER}:${PASS}" \
+    -T "${file}" "${DAV}/${REMOTE}/${rel}" >/dev/null
   echo "uploaded ${REMOTE}/${rel}"
   count=$((count + 1))
 done < <(find . -type f ! -name '.gitkeep' | sort)

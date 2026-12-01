@@ -24,13 +24,8 @@ st.caption("Metrics come from Silver fct_pods (one row per pod).")
 filters = sidebar_filters()
 last_refreshed()
 
-COLS = {
-    "qos", "pod_phase", "gpu_constraint_type", "creation_time",
-    "queue_wait_sec", "run_duration_sec",
-}
-where, params = where_clause(
-    filters, COLS, date_col="creation_time", epoch=True
-)
+COLS = {"gpu_model", "qos"}
+where, params = where_clause(filters, COLS, date_col=None)
 base = f"FROM {SILVER_FCT} WHERE {where}"
 
 kpi = query(

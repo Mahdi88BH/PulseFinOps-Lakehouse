@@ -18,17 +18,17 @@ FILTER_COLUMNS = ("gpu_model", "qos", "pod_phase", "gpu_constraint_type")
 
 
 def _safe_distinct(table: str, column: str) -> list[str]:
+    sql = (
+        f"SELECT DISTINCT {column} AS v FROM {table} "
+        f"WHERE {column} IS NOT NULL ORDER BY v"
+    )
     try:
-        df = query(
-            f"SELECT DISTINCT {column} AS v FROM {table} "
-            f"WHERE {column} IS NOT NULL ORDER BY v"
-        )
-        return df["v"].astype(str).tolist()
+        df = query(sql)
+        return [str(v) for v in df["v"].tolist() if v not in (None, "")]
     except Exception:  # noqa: BLE001
         return []
 
 
-@st.cache_data(ttl=300)
 def _filter_choices() -> dict[str, list[str]]:
     return {
         "gpu_model": _safe_distinct(SUPPLY, "gpu_model"),
@@ -84,11 +84,12 @@ def where_clause(
     clauses: list[str] = []
     params: dict = {}
     for name in FILTER_COLUMNS:
-        values = filters.get(name)
-        if values and name in columns:
-            key = f"p_{name}"
-            clauses.append(f"{alias}{name} IN :{key}")
-            params[key] = list(values)
+        values = filters.get(name) or []
+        if not values or name not in columns:
+            continue
+        key = f"p_{name}"
+        clauses.append(f"{alias}{name} IN :{key}")
+        params[key] = list(values)
 
     start, end = filters.get("date_range", (None, None))
     if date_col and date_col in columns and start and end:

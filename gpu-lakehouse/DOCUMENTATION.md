@@ -74,10 +74,12 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
    FinOps no-double-count invariant. It is an Airflow task and a standalone
    `make` target.
 7. **Serve** — `spark-thrift` exposes the Iceberg catalog at
-   `hive://spark-thrift:10000/lakehouse`. Streamlit and Superset query the same
-   tables through PyHive/SQLAlchemy.
-8. **Share** — `export_assets.py` writes CSV/YAML extracts into `exports/`,
-   which are optionally published to Nextcloud over WebDAV.
+   `hive://spark-thrift:10000/lakehouse`. Streamlit queries it through a raw
+   PyHive connection; Superset reaches it through its SQLAlchemy/PyHive
+   dialect. Both read the same Iceberg tables.
+8. **Share** — `spark/export_assets.py` writes CSV/YAML extracts into
+   `exports/`; `opencloud/export_gold.py` refreshes only the three Gold CSVs
+   through the Thrift Server. Both feed the optional Nextcloud WebDAV sync.
 
 ### 1.3 Core Design Invariants
 
@@ -91,7 +93,12 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
   run; every consumer must pin to `MAX(window_ts)` (or deliberately compare
   windows) to avoid summing the same pod repeatedly.
 - **All trace timestamps are seconds.** No millisecond conversion is applied
-  to `creation_time`, `scheduled_time`, or `deletion_time`.
+  to `creation_time`, `scheduled_time`, or `deletion_time`. These values are
+  trace-relative offsets, not Unix wall-clock epochs; only Gold `window_ts` is
+  a real pipeline timestamp.
+- **Filters are defensive.** Empty sidebar selections add no predicate, so the
+  generated `WHERE` clause defaults to `1=1`; a date filter is applied only
+  when the queried table exposes a real timestamp column.
 
 ---
 
@@ -129,7 +136,7 @@ flowchart LR
 
     subgraph Ingestion
         PG -->|"logical WAL<br/>REPLICA IDENTITY FULL"| DBZ["Debezium Connect 2.7"]
-        DBZ --> KAFKA[("Kafka 3.7 KRaft<br/>gpu.public.openb_node<br/>gpu.public.openb_pod")]
+        DBZ --> KAFKA[("Kafka (cp-kafka 7.5.0, KRaft)<br/>gpu.public.openb_node<br/>gpu.public.openb_pod")]
     end
 
     subgraph Lakehouse
@@ -153,7 +160,9 @@ flowchart LR
         THRIFT --> SUPERSET["Superset :8088<br/>deep-dive dashboards"]
         SUPERSET -.->|"embedded iframes"| STREAMLIT
         ICE --> EXPORT["export_assets.py"]
+        THRIFT --> EXPORTGOLD["export_gold.py"]
         EXPORT --> NC["Nextcloud :8085<br/>WebDAV /exports"]
+        EXPORTGOLD --> NC
     end
 ```
 
@@ -172,11 +181,16 @@ flowchart LR
   issued from the URI succeeds while `spark.sql.defaultCatalog=lakehouse`
   resolves two-part dataset names such as `gold.finops_gpu_cost_attribution`.
 - **Superset** stores metadata in `superset_meta` on the shared PostgreSQL
-  instance. A bootstrap script registers the "Spark SQL" database, three Gold
-  datasets, and three published dashboards.
-- **Streamlit** queries the Thrift server through a single cached
-  `query(sql, params)` function (60-second TTL) and embeds the Superset
-  dashboards as iframes.
+  instance. The bootstrap script uses the Superset ORM (not the REST API) to
+  create the "Spark SQL" database, three Gold datasets, one table chart per
+  dashboard, and three published dashboards. Charts are linked through the
+  dashboard's `slices` relationship; `position_json` is intentionally not
+  written, so a chart may need to be dragged onto the canvas once in the
+  dashboard editor.
+- **Streamlit** uses a cached raw PyHive connection (`get_connection()`) and a
+  single cached `query(sql, params)` function (60-second TTL). Named `:p_*`
+  filter placeholders are normalized to PyHive `%s` placeholders before
+  `pd.read_sql()`. The app also embeds the Superset dashboards as iframes.
 
 ### 2.4 Storage Layout
 
@@ -312,9 +326,9 @@ model uses `num_gpu` as the allocatable GPU unit.
   Bronze.
 - No duplicate `pod_name` exists in `fct_pods`.
 - The bridge contains no rows for `ANY_GPU`, `CPU_ONLY`, or `num_gpu = 0`.
-- Per-pod bridge cardinality is consistent with `allowed_model_count`
-  (see [Appendix B](#appendix-b-threats-to-validity-and-review-notes) for a
-  code-review note on the currently implemented assertion).
+- Per-pod bridge cardinality matches `allowed_model_count`:
+  `COUNT(bridge rows per pod) = fct_pods.allowed_model_count`. The same check
+  is repeated by the DQ gate.
 
 ### 3.3 Gold Layer — Business Logic
 
@@ -662,35 +676,71 @@ Special cases:
 
 The home page (`streamlit/app.py`) shows four KPIs and navigation:
 
-- **Total pods** — count from Silver `fct_pods` (all pods, not only GPU pods).
-- **Total GPU-hours** — sum from the latest FinOps snapshot.
-- **Total spend** — sum of `cost_usd` from the latest FinOps snapshot.
-- **Average queue wait** — mean `queue_wait_sec` from Silver.
+- **Total pods** — `COUNT(DISTINCT pod_name)` from Silver `fct_pods`; this is a
+  global fleet count and deliberately ignores sidebar filters.
+- **Average queue wait** — `AVG(queue_wait_sec)` from Silver `fct_pods` where
+  the value is not null; also global.
+- **Total GPU-hours** — `SUM(gpu_hours)` from the latest Gold FinOps snapshot,
+  respecting the `gpu_model`, `qos`, and `window_ts` date filters.
+- **Total spend** — `SUM(cost_usd)` from the same latest FinOps snapshot.
 - **Last pipeline run** — `MAX(window_ts)` from Gold.
 
 Gold KPIs pin to `MAX(window_ts)` so accumulated snapshots are never summed.
 Every page shares a sidebar filter block (`gpu_model`, `qos`, `pod_phase`,
 `gpu_constraint_type`, date range), a "Last refreshed HH:MM:SS" caption, and a
-"Refresh data" button that clears the query cache. Filters apply only where
-the underlying table exposes the column.
+"Refresh data" button that clears the query cache.
+
+Sidebar option queries use `SELECT DISTINCT <column> AS v FROM <table> WHERE
+<column> IS NOT NULL ORDER BY v` and are wrapped in `query(...)` so a failing
+source table cannot crash the page. Empty selections are omitted entirely, so
+the generated predicate defaults to `1=1`; no `IN (NULL)` or `IN ()` is ever
+emitted. The date range is applied only where the table exposes a real
+timestamp (`window_ts`), never to Silver `creation_time`.
 
 | Page | What it shows | Why it matters |
 |---|---|---|
-| **1. FinOps** | Spend KPIs; spend by model (bar); spend by QoS (pie); cost over pod creation date (area); top 20 pods by cost; share-factor audit table and flexible-pod detail rows | Identifies expensive models/QoS and spend concentration; the audit table proves no pod is double-counted |
+| **1. FinOps** | Spend KPIs; spend by model (bar); spend by QoS (pie); cost over relative pod creation day (area); top 20 pods by cost; share-factor audit table and flexible-pod detail rows | Identifies expensive models/QoS and spend concentration; the audit table proves no pod is double-counted |
 | **2. Scheduling** | Pod-phase distribution; queue-wait histogram; run-duration box plot by QoS; P50/P95 queue wait by QoS | Exposes queue bottlenecks and QoS-level latency; reveals failed/pending share of the fleet |
 | **3. Pool Supply vs Demand** | Grouped bars of capacity vs pinned vs flexible demand per model; utilization-ratio heatmap across pipeline runs | Flags structurally oversubscribed GPU models and tracks how pressure evolves between runs |
 | **4. Eligibility** | Candidate-node histogram; demand-class distribution; eligibility rate per allowed GPU model | Shows whether pending work is placeable; highlights model/capacity gaps |
 | **5. Superset Embedded** | Three 900px Superset dashboards embedded as iframes, with captions | Provides a single entry point to the deep-dive layer while stating that interactive filters live in Superset |
 
-The FinOps "cost over time" chart joins the latest FinOps snapshot to
-Silver `fct_pods` on `pod_name` and groups cost by `to_date(creation_time)`.
-This is deliberately different from `window_ts`: `window_ts` is the pipeline
-run time, whereas pod creation time is the actual workload timeline.
+Filter scope by page:
+
+- **FinOps** applies `gpu_model`, `qos`, and the `window_ts` date range to Gold.
+- **Scheduling** applies only `qos`. Silver has no `gpu_model`, and its
+  `creation_time` is a trace-relative offset rather than a wall-clock epoch, so
+  the page deliberately applies no date filter and always queries
+  `silver.fct_pods` with `1=1` when no QoS is selected.
+- **Pool Supply vs Demand** applies `gpu_model` and the `window_ts` date range
+  to Gold; the heatmap deliberately spans all pipeline runs.
+- **Eligibility** applies `gpu_constraint_type` and the `window_ts` date range
+  to Gold; the per-model chart additionally joins the Silver bridge.
+
+The FinOps "cost over time" chart joins the latest FinOps snapshot to Silver
+`fct_pods` on `pod_name` and groups by `to_date(creation_time)`. Because
+`creation_time` is a relative trace offset, the x-axis is a relative workload
+day index, not a calendar date. For actual pipeline-run history, use
+`window_ts` (for example, the Pool page heatmap).
 
 ### 5.4 Superset — Deep-Dive Dashboards (`http://localhost:8088`)
 
-The bootstrap script creates one dataset per Gold table (schema `gold`) and
-three published dashboards:
+The bootstrap script (`superset/bootstrap_superset.py`) runs inside the
+Superset container after the app is healthy. It uses the Superset ORM, not the
+REST API, so CSRF tokens and anonymous-user ownership are not involved:
+
+1. Create or reuse the `Spark SQL` database with URI
+   `hive://spark-thrift:10000/lakehouse`.
+2. Create or reuse one dataset per Gold table, in schema `gold`, owned by the
+   admin user.
+3. Create or reuse one table chart per dashboard, owned by the admin user.
+4. Create or reuse three published dashboards, owned by the admin user, and
+   append each chart to `dashboard.slices`.
+
+No `position_json` is written. The chart is formally linked to the dashboard,
+but its tile must be dragged onto the canvas once in the Superset dashboard
+editor. This avoids the brittle hand-written layout that previously left
+dashboards blank.
 
 | Dashboard | Slug | Dataset | Primary use |
 |---|---|---|---|
@@ -699,12 +749,12 @@ three published dashboards:
 | Pool Supply vs Demand | `pool-supply-demand` | `gpu_pool_supply_vs_demand` | Capacity versus pinned/flexible demand and utilization ratios |
 
 Datasets are registered with two-part names (`gold.<table>`) because the
-Thrift session defaults to the `lakehouse` catalog. The bootstrap adds one
-simple table chart per dashboard; reviewers can add richer charts in the
-Superset UI. Dashboards are published and use `PUBLIC_ROLE_LIKE = "Gamma"` so
-the anonymous iframe embed works. `TALISMAN_ENABLED = False` is a local
-development setting that allows the Streamlit iframes; a shared deployment
-should replace it with an explicit `frame-ancestors` allowlist.
+Thrift session defaults to the `lakehouse` catalog. Dashboards are published
+and use `PUBLIC_ROLE_LIKE = "Gamma"` so the anonymous iframe embed works.
+`TALISMAN_ENABLED = False` is a local development setting that allows the
+Streamlit iframes; a shared deployment should replace it with an explicit
+`frame-ancestors` allowlist. The admin credentials default to `admin/admin`
+and are overridden with `SUPERSET_ADMIN_*`.
 
 Note the division of responsibility: the Superset "Cluster Scheduling Health"
 dashboard is built on **Gold eligibility**, whereas the Streamlit Scheduling
@@ -910,25 +960,26 @@ Deleted pods (`op='d'`) are retained as one row using the before-image. Their
 contribute historical cost. Null or non-positive durations contribute zero
 GPU-hours rather than being dropped.
 
-### B.6 Review Note: Bridge Cardinality Assertion
+### B.6 Bridge Cardinality Check
 
-Two checks — one in `spark/silver_build.py` and one in `spark/dq_gate.py` —
-currently verify bridge cardinality as:
-
-```text
-SUM(bridge.allowed_model_count) = fct_pods.allowed_model_count
-```
-
-Each bridge row stores `N = allowed_model_count`, so for a multi-spec pod this
-expression evaluates to `N²` and will flag `MULTI_SPEC` pods (`N > 1`) even
-when the bridge is correct. The intended invariant is the number of bridge
-rows per pod:
+The implemented invariant is the number of bridge rows per pod, not the sum of
+their `allowed_model_count` values:
 
 ```text
-COUNT(bridge rows) = fct_pods.allowed_model_count
+COUNT(bridge rows per pod) = fct_pods.allowed_model_count
 ```
 
-This is an implementation defect in the assertion, not in the bridge
-construction; it should be corrected (replace `SUM` with `COUNT(*)`) before
-treating the Silver/DQ gate as a clean acceptance signal. It is recorded here
-because the affected checks are part of the documented validation path.
+Both `spark/silver_build.py` and `spark/dq_gate.py` use `COUNT(b.gpu_model)`
+grouped by `pod_name` and compare it with `fct_pods.allowed_model_count`.
+Summing `allowed_model_count` across bridge rows would produce `N²` for a
+multi-spec pod and is therefore not used.
+
+### B.7 Trace Timestamps Are Relative Offsets
+
+`creation_time`, `scheduled_time`, and `deletion_time` are trace-relative
+seconds (for example `427061`), not Unix epochs. Converting them with
+`from_unixtime()` yields 1970 dates, so applying a calendar date filter to
+Silver would incorrectly return zero rows. The Scheduling page therefore
+applies no date filter; date filtering is reserved for Gold `window_ts`, which
+is a real pipeline timestamp. The FinOps cost-over-time chart uses
+`to_date(creation_time)` only as a relative workload-day index.

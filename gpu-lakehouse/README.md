@@ -67,8 +67,8 @@ space.
 | OpenCloud    | **Sharing**                  | YAML inventories, SQL/PySpark, Gold CSV extracts, dashboard snapshots   |
 
 Native Streamlit pages query Gold through `streamlit/query.py`
-(SQLAlchemy → Spark Thrift, cached 60s). Superset dashboards are embedded
-via `st.components.v1.iframe()` on the same origin.
+(raw PyHive connection → Spark Thrift, cached 60s). Superset dashboards are
+embedded via `st.components.v1.iframe()` on the same origin.
 
 ## GPU-spec edge cases
 
@@ -150,7 +150,7 @@ a shared deployment.
 
 `docker compose up -d streamlit` serves http://localhost:8501. The app queries
 the Thrift server (`hive://spark-thrift:10000/lakehouse`) via
-`streamlit/query.py` (`get_engine()` + cached `query(sql, params)`, TTL 60s).
+`streamlit/query.py` (`get_connection()` + cached `query(sql, params)`, TTL 60s).
 
 Pages: home KPIs and links, FinOps, Scheduling, Pool Supply vs Demand,
 Eligibility, and Superset Embedded. Each page shares the `streamlit/theme.py`

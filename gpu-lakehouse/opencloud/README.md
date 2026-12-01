@@ -8,11 +8,18 @@ its own; WebDAV sync is the sharing step.
 
 | Item | Value |
 |------|-------|
-| URL | `http://localhost:8085` (`NEXTCLOUD_PORT`) |
-| WebDAV | `http://localhost:8085/remote.php/dav/files/<user>/` |
+| URL from host | `http://localhost:8085` (`NEXTCLOUD_PORT`) |
+| URL inside Compose | `http://nextcloud:80` |
+| WebDAV inside Compose | `http://nextcloud:80/remote.php/dav/files/<user>/` |
+| WebDAV from host | `http://localhost:8085/remote.php/dav/files/<user>/` |
 | User | `NEXTCLOUD_ADMIN_USER` (default `admin`) |
 | Password | `NEXTCLOUD_ADMIN_PASSWORD` from `.env` |
 | Storage | SQLite in the `nextcloud_data` volume |
+
+`opencloud/sync.sh` defaults to the Compose-internal URL
+`http://nextcloud:80`. When running it from the host, set
+`NEXTCLOUD_URL=http://localhost:8085` (the `make sync-exports` target does
+this automatically).
 
 ## Folder mapping
 
@@ -24,13 +31,42 @@ its own; WebDAV sync is the sharing step.
 ./exports/dashboard_snapshots/streamlit/   -> /exports/dashboard_snapshots/streamlit/
 ```
 
+## Gold CSV export through Spark Thrift
+
+`opencloud/export_gold.py` connects to the Spark Thrift Server with PyHive and
+writes the latest snapshot of each Gold table into `exports/reports/`:
+
+```
+exports/reports/finops_gpu_cost_attribution.csv
+exports/reports/pod_scheduling_eligibility.csv
+exports/reports/gpu_pool_supply_vs_demand.csv
+```
+
+It defaults to `MAX(window_ts)` per table; pass `--all-windows` to dump every
+accumulated snapshot. Run it on the host if PyHive is installed, or inside the
+Compose network using the Streamlit image:
+
+```bash
+docker compose run --rm --no-deps --entrypoint python \
+  -v "${PWD}/opencloud:/opt/opencloud:ro" \
+  -v "${PWD}/exports:/opt/exports" \
+  streamlit /opt/opencloud/export_gold.py \
+  --host spark-thrift --exports-dir /opt/exports
+```
+
 ## Publish and verify
 
 ```bash
 docker compose up -d nextcloud
-make exports          # regenerate CSVs + YAML + SQL into ./exports
-make sync-exports     # WebDAV MKCOL + PUT of every file in ./exports
-make verify-opencloud # PROPFIND reports/gpu_pool_supply_vs_demand.csv
+
+# Inside the Compose network (sync.sh default: http://nextcloud:80)
+bash opencloud/sync.sh
+
+# From the host (Make target sets NEXTCLOUD_URL=http://localhost:8085)
+make sync-exports
+
+# Verify from the host
+make verify-opencloud             # PROPFIND reports/gpu_pool_supply_vs_demand.csv
 ```
 
 `opencloud/sync.sh` waits for `status.php` to report `"installed":true`,

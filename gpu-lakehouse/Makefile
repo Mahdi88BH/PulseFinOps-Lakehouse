@@ -94,8 +94,8 @@ exports: ## Phase 10: regenerate Gold CSVs, node YAML and SQL copies
 opencloud: ## Phase 10: start Nextcloud
 	$(COMPOSE) up -d nextcloud
 
-sync-exports: ## Phase 10: upload ./exports to Nextcloud over WebDAV
-	bash opencloud/sync.sh
+sync-exports: ## Phase 10: upload ./exports to Nextcloud over WebDAV (host)
+	NEXTCLOUD_URL=$${NEXTCLOUD_URL:-http://localhost:$${NEXTCLOUD_PORT:-8085}} bash opencloud/sync.sh
 
 verify-opencloud: ## Phase 10: PROPFIND a synced report (expect 207)
 	bash opencloud/verify.sh
