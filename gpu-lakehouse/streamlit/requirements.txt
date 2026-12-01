@@ -1,0 +1,8 @@
+streamlit>=1.36
+plotly>=5.20
+pandas>=2.0
+SQLAlchemy>=1.4,<2.0
+PyHive>=0.7
+thrift-sasl>=0.4
+pure-sasl>=0.6.2
+python-dotenv>=1.0

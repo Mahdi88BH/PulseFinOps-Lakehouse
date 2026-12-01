@@ -1,0 +1,45 @@
+# Phase 7: Airflow 2.9 (LocalExecutor) + a self-contained Spark submit client.
+#
+# The scheduler/webserver run here, and the DAG shells out to `spark-submit`
+# in local[*] mode with the Iceberg + hadoop-aws jars baked into the image
+# (same versions as spark/Dockerfile.spark), so Airflow does not need the
+# Docker socket. The spark/ app code is bind-mounted at /opt/app/spark.
+FROM apache/airflow:2.9.3-python3.11
+
+USER root
+
+ARG ICEBERG_VERSION=1.5.2
+ARG HADOOP_AWS_VERSION=3.3.4
+ARG AWS_SDK_BUNDLE_VERSION=1.12.262
+ARG SPARK_MINOR=3.5
+ARG SPARK_VERSION=3.5.1
+ARG SCALA_MINOR=2.12
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openjdk-17-jre-headless curl ca-certificates procps \
+ && rm -rf /var/lib/apt/lists/*
+
+# Airflow refuses to run pip as root; psycopg2 lets the start script create
+# the airflow_meta database.
+USER airflow
+RUN pip install --no-cache-dir "pyspark==${SPARK_VERSION}" psycopg2-binary
+
+# The jars and the spark-submit wrapper live in airflow-owned user
+# site-packages / ~/.local/bin, so no root is required after the pip install.
+RUN SPARK_JARS="$(python -c 'import os, pyspark; print(os.path.join(os.path.dirname(pyspark.__file__), "jars"))')" \
+ && curl -fsSL -o "${SPARK_JARS}/iceberg-spark-runtime-${SPARK_MINOR}_${SCALA_MINOR}-${ICEBERG_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-${SPARK_MINOR}_${SCALA_MINOR}/${ICEBERG_VERSION}/iceberg-spark-runtime-${SPARK_MINOR}_${SCALA_MINOR}-${ICEBERG_VERSION}.jar" \
+ && curl -fsSL -o "${SPARK_JARS}/hadoop-aws-${HADOOP_AWS_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/${HADOOP_AWS_VERSION}/hadoop-aws-${HADOOP_AWS_VERSION}.jar" \
+ && curl -fsSL -o "${SPARK_JARS}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/${AWS_SDK_BUNDLE_VERSION}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar" \
+ && SPARK_SUBMIT="$(python -c 'import os, pyspark; print(os.path.join(os.path.dirname(pyspark.__file__), "bin", "spark-submit"))')" \
+ && USER_BIN="$(python -c 'import os, site; print(os.path.join(site.USER_BASE, "bin"))')" \
+ && mkdir -p "${USER_BIN}" \
+ && printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "${SPARK_SUBMIT}" > "${USER_BIN}/spark-submit" \
+ && chmod +x "${USER_BIN}/spark-submit"
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+ENV PATH="/home/airflow/.local/bin:${PATH}"

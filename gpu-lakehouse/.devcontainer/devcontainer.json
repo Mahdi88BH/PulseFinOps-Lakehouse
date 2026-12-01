@@ -1,0 +1,21 @@
+{
+  "name": "gpu-lakehouse (spark)",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+  "workspaceFolder": "/workspace",
+  "remoteUser": "1001",
+  "forwardPorts": [5432, 8080, 8083, 8333, 8501, 8088, 10000],
+  "postCreateCommand": "python --version && echo devcontainer ready",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-toolsai.jupyter",
+        "redhat.vscode-yaml"
+      ]
+    }
+  }
+}

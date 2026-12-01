@@ -1,0 +1,4 @@
+# Placeholder for Phase 1 loader dependencies.
+psycopg2-binary==2.9.9
+python-dotenv==1.0.1
+pandas==2.2.2

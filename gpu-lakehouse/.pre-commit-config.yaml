@@ -1,0 +1,10 @@
+repos:
+  - repo: local
+    hooks:
+      - id: password-leak
+        name: Block committed secrets / passwords
+        language: system
+        types: [text]
+        exclude: ^(\.env\.example|README\.md|PROMPT\.md|data/|docs/|seaweedfs/s3\.json|\.pre-commit-config\.yaml)
+        entry: >-
+          bash -c 'grep -nEI "(password|passwd|secret|access[_-]?key)[[:space:]]*[:=][[:space:]]*[^[:space:]]{4,}" "$@" | grep -vE "change_me|CHANGE_ME|example|placeholder|\$\{" && exit 1 || exit 0' --

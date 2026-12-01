@@ -1,0 +1,15 @@
+# Phase 1 loader image. Build context is the repo root (see docker-compose.yml).
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY scripts/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY scripts/ /app/scripts/
+COPY data/ /app/data/
+
+CMD ["python", "/app/scripts/load_all.py"]
