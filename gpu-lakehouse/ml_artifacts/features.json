@@ -1,0 +1,54 @@
+{
+  "target": "queue_wait_sec",
+  "raw_input_columns": [
+    "cpu_milli",
+    "memory_mib",
+    "num_gpu",
+    "has_gpu_spec",
+    "cpu_per_gpu",
+    "mem_per_gpu",
+    "gpu_spec_clean",
+    "qos_clean"
+  ],
+  "numeric_features": [
+    "cpu_milli",
+    "memory_mib",
+    "num_gpu",
+    "has_gpu_spec",
+    "cpu_per_gpu",
+    "mem_per_gpu"
+  ],
+  "categorical_features": [
+    "gpu_spec_clean",
+    "qos_clean"
+  ],
+  "transformed_feature_names": [
+    "num__cpu_milli",
+    "num__memory_mib",
+    "num__num_gpu",
+    "num__has_gpu_spec",
+    "num__cpu_per_gpu",
+    "num__mem_per_gpu",
+    "cat__gpu_spec_clean_A10|G2|P100|T4|V100M16|V100M32|V100M32",
+    "cat__gpu_spec_clean_A10|G2|T4|V100M16|V100M32",
+    "cat__gpu_spec_clean_A10|T4",
+    "cat__gpu_spec_clean_G2",
+    "cat__gpu_spec_clean_G2|P100|T4|V100M16|V100M32",
+    "cat__gpu_spec_clean_G3",
+    "cat__gpu_spec_clean_NONE",
+    "cat__gpu_spec_clean_P100",
+    "cat__gpu_spec_clean_P100|T4|V100M16|V100M32",
+    "cat__gpu_spec_clean_P100|V100M16",
+    "cat__gpu_spec_clean_P100|V100M16|V100M32",
+    "cat__gpu_spec_clean_T4",
+    "cat__gpu_spec_clean_T4|V100M16|V100M32",
+    "cat__gpu_spec_clean_V100M16",
+    "cat__gpu_spec_clean_V100M16|V100M32",
+    "cat__gpu_spec_clean_V100M16|V100M32|V100M32",
+    "cat__gpu_spec_clean_V100M32",
+    "cat__qos_clean_BE",
+    "cat__qos_clean_Burstable",
+    "cat__qos_clean_Guaranteed",
+    "cat__qos_clean_LS"
+  ]
+}
