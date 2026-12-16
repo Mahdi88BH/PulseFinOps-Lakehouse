@@ -224,7 +224,7 @@ services:
       - ./spark:/opt/app/spark
     entrypoint: ["/bin/bash", "/opt/app/spark/start_thrift.sh"]
     healthcheck:
-      test: ["CMD-SHELL", "(exec 3<>/dev/tcp/127.0.0.1/10000) || exit 1"]
+      test: ["CMD", "bash", "-lc", "echo > /dev/tcp/127.0.0.1/10000"]
       interval: 15s
       timeout: 5s
       retries: 30
