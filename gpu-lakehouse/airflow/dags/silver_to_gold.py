@@ -65,4 +65,11 @@ with DAG(
         append_env=True,
     )
 
-    silver >> dq_gate >> gold
+    ml_predict = BashOperator(
+        task_id="ml_predict",
+        bash_command=_submit("ml_predict.py"),
+        append_env=True,
+        env={"ML_ARTIFACTS_DIR": os.getenv("ML_ARTIFACTS_DIR", "/opt/app/ml_artifacts")},
+    )
+
+    silver >> dq_gate >> gold >> ml_predict
