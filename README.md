@@ -53,16 +53,24 @@ space.
           └──────────────────┘          └──────────────────┘
                     │
                     ▼
-          ┌──────────────────┐
-          │  OpenCloud space │  shared artifacts
-          └──────────────────┘
+          ┌──────────────────┐          ┌──────────────────────────────┐
+          │  OpenCloud space │          │ ML branch: Silver fct_pods   │
+          │  shared artifacts│          │ → Spark MLlib notebook       │
+          └──────────────────┘          │ → MLflow :5000 registry      │
+                                        │ → mlflow-serving :5001       │
+                                        └──────────────────────────────┘
 ```
+
+The ML branch reads Silver `fct_pods`, trains three Spark MLlib candidates
+with CrossValidator, tracks runs in MLflow, registers the best as
+`pod_failure_classifier` in stage `Production`, and serves predictions to the
+Streamlit **ML Predict** page.
 
 ## UI map
 
 | Surface      | Role                         | What lives there                                                        |
 |--------------|------------------------------|-------------------------------------------------------------------------|
-| Streamlit    | **Primary UI**               | Home KPIs + FinOps, Scheduling, Pool Supply/Demand, Eligibility pages   |
+| Streamlit    | **Primary UI**               | Home KPIs + FinOps, Scheduling, Pool Supply/Demand, Eligibility, ML Predict pages |
 | Superset     | **Deep-dive BI (embedded)**  | `gpu-finops`, `cluster-health`, `pool-supply-demand` dashboards in iframes |
 | OpenCloud    | **Sharing**                  | YAML inventories, SQL/PySpark, Gold CSV extracts, dashboard snapshots   |
 
@@ -102,8 +110,10 @@ fan-out join.
 | 6  | `docker compose exec spark spark-submit .../gold_build.py` |
 | 7  | `docker compose up -d airflow` (UI :8082, DAG `silver_to_gold` runs `bronze -> silver -> dq_gate -> gold`, `*/15`); trigger with `make airflow-trigger` |
 | 8  | `docker compose up -d spark-thrift superset` (dashboards + Thrift :10000) |
-| 9  | `docker compose up -d streamlit` (UI :8501, embeds Superset) |
-| 10 | `docker compose up -d opencloud` (or `./exports` + WebDAV sync) |
+| 9  | `docker compose up -d streamlit` (UI :8501, ML prediction page + embedded Superset) |
+| 10 | `docker compose up -d nextcloud` (or `./exports` + WebDAV sync) |
+| 11 | `docker compose up -d redpanda-console` (optional Kafka/CDC UI, :8086) |
+| 12 | `docker compose build mlflow mlflow-serving && docker compose up -d mlflow`; execute `notebooks/02_ml_pod_failure.ipynb` headless; `docker compose up -d mlflow-serving`; rebuild/recreate `streamlit` (MLflow :5000, serving :5001) |
 
 `load_all.py` remains available as a manual bulk fallback, but is not run by
 `docker compose up`: `docker compose run --rm loader python /app/scripts/load_all.py`.
@@ -121,6 +131,8 @@ Set `LIVE_LOAD_DELAY=0.3` for a slower live demo in Redpanda Console.
 | SeaweedFS master/filer/volume | 9333 / 8080 / 8888 |
 | Airflow         | 8082  |
 | Spark Thrift    | 10000 |
+| MLflow          | 5000  |
+| MLflow Serving  | 5001  |
 | Superset        | 8088  |
 | Streamlit       | 8501  |
 
@@ -160,10 +172,11 @@ the Thrift server (`hive://spark-thrift:10000/lakehouse`) via
 `streamlit/query.py` (`get_connection()` + cached `query(sql, params)`, TTL 60s).
 
 Pages: home KPIs and links, FinOps, Scheduling, Pool Supply vs Demand,
-Eligibility, and Superset Embedded. Each page shares the `streamlit/theme.py`
-sidebar filters (GPU model, QoS, pod phase, GPU constraint, date range) and a
-**Refresh data** button that clears the query cache. Gold pages pin to
-`MAX(window_ts)` so accumulated snapshots are not double counted.
+Eligibility, ML Predict, and Superset Embedded. Each page shares the
+`streamlit/theme.py` sidebar filters (GPU model, QoS, pod phase, GPU
+constraint, date range) and a **Refresh data** button that clears the query
+cache. Gold pages pin to `MAX(window_ts)` so accumulated snapshots are not
+double counted.
 
 Optional screenshots (one PNG per page into
 `exports/dashboard_snapshots/streamlit/`):
@@ -173,10 +186,11 @@ pip install playwright && playwright install chromium
 python scripts/capture_streamlit_screenshots.py   # or: make streamlit-screenshots
 ```
 
-If Playwright is unavailable, capture the six pages manually. The Superset
-page expects `http://localhost:8088`; override with `SUPERSET_PUBLIC_URL`. If
-an iframe is blank, check the browser console for X-Frame-Options/CSP errors
-and see the Phase 8 `TALISMAN_ENABLED` note.
+If Playwright is unavailable, capture the seven pages manually. The ML page
+reads the model schema from `exports/reports/ml_input_schema.json`; the
+Superset page expects `http://localhost:8088` (override with
+`SUPERSET_PUBLIC_URL`). If an iframe is blank, check the browser console for
+X-Frame-Options/CSP errors and see the Phase 8 `TALISMAN_ENABLED` note.
 
 ## Phase 10: OpenCloud sharing layer
 
@@ -203,6 +217,47 @@ make verify-opencloud   # PROPFIND a report, expects HTTP 207
 
 The plain `./exports/` folder remains usable without Nextcloud; the WebDAV
 sync is the optional publishing step.
+
+## Phase 12: ML pod-failure prediction with MLflow
+
+The ML pipeline reads `lakehouse.silver.fct_pods` and predicts
+`pod_phase == 'Failed'` (`label = 1`, otherwise `0`).
+
+- **Features:** numeric `cpu_milli`, `memory_mib`, `num_gpu`,
+  `effective_gpu_units`, `allowed_model_count`, `queue_wait_sec`,
+  `run_duration_sec`; categorical `qos`, `gpu_constraint_type`. Rows with null
+  label/categoricals are dropped; numeric gaps are filled with `0`.
+- **Candidates:** LogisticRegression, RandomForestClassifier, GBTClassifier,
+  each tuned with 3-fold `CrossValidator` on AUC.
+- **Tracking:** experiment `gpu-pod-failure`; params and test metrics (AUC,
+  accuracy, F1, weighted precision, weighted recall) are logged for every
+  candidate. The best model by test AUC (F1 fallback) is registered as
+  `pod_failure_classifier` in stage `Production`.
+- **Serving:** `http://localhost:5001/invocations` accepts
+  `{"dataframe_split": {"columns": [...], "data": [[...]]}}` and returns
+  `prediction`, `failed_probability`, and `not_failed_probability`.
+- **MLflow state:** metadata in Postgres `mlflow_meta`, artifacts in named
+  volume `mlflow_artifacts` through the `mlflow-artifacts:/` proxy; MLflow UI
+  at `http://localhost:5000`.
+
+The notebook writes `exports/reports/ml_input_schema.json` and copies it to
+`s3a://lakehouse-warehouse/ml/input_schema.json`. MLflow is pinned to
+`2.17.2`; if upgraded to 3.x, replace stage `Production` with alias `champion`
+in the notebook, `start_serving.sh`, and Streamlit.
+
+```bash
+docker compose build mlflow mlflow-serving
+docker compose up -d mlflow
+# execute headless without modifying the notebook:
+docker compose run --rm --entrypoint bash mlflow-serving -lc \
+  "cd /opt/app && /opt/venv/bin/jupyter-nbconvert --to markdown --execute --stdout --ExecutePreprocessor.timeout=1800 notebooks/02_ml_pod_failure.ipynb"
+docker compose up -d mlflow-serving
+docker compose build streamlit
+docker compose up -d --force-recreate streamlit
+```
+
+Open `http://localhost:8501/ML_Predict` to load an existing pod, manually
+enter features, call the serving endpoint, and compare recent MLflow runs.
 
 ## Secrets
 

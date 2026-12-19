@@ -1,0 +1,20 @@
+FROM gpu-lakehouse-spark:3.5
+
+USER root
+
+ARG MLFLOW_VERSION=2.17.2
+
+# Fallback if SQLAlchemy 2.x remains incompatible: the MLflow import fix is in MLflow >=3.9.0.
+RUN pip install --no-cache-dir "mlflow==${MLFLOW_VERSION}" "sqlalchemy>=2.0,<2.1" "alembic<1.17"
+
+COPY start_serving.sh /opt/mlflow/start_serving.sh
+RUN chmod +x /opt/mlflow/start_serving.sh
+
+ENV MLFLOW_TRACKING_URI=http://mlflow:5000 \
+    MLFLOW_SERVING_PORT=5001 \
+    MODEL_NAME=pod_failure_classifier \
+    MODEL_STAGE=Production
+
+EXPOSE 5001
+
+ENTRYPOINT ["/opt/mlflow/start_serving.sh"]

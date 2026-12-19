@@ -6,6 +6,7 @@
 #   Phase 8  -> spark-thrift + superset
 #   Phase 9  -> streamlit
 #   Phase 11 -> redpanda-console (live CDC demo UI)
+#   Phase 12 -> mlflow + mlflow-serving (ML tracking and prediction API)
 name: gpu-lakehouse
 
 services:
@@ -178,6 +179,8 @@ services:
       AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
       AWS_REGION: ${S3_REGION:-us-east-1}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_SERVING_URL: http://mlflow-serving:5001
     ports:
       - "8081:8080"   # Spark master UI (SeaweedFS filer keeps 8080)
       - "7077:7077"
@@ -248,6 +251,8 @@ services:
     image: gpu-lakehouse-spark:3.5
     container_name: gpu-spark-thrift
     depends_on:
+      mlflow:
+        condition: service_healthy
       seaweedfs:
         condition: service_started
       s3-init:
@@ -276,6 +281,71 @@ services:
       start_period: 90s
     restart: unless-stopped
 
+  mlflow:
+    build:
+      context: ./mlflow
+      dockerfile: Dockerfile.mlflow
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-2.17.2}
+    image: gpu-lakehouse-mlflow:${MLFLOW_VERSION:-2.17.2}
+    container_name: gpu-mlflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/mlflow_meta
+      MLFLOW_ARTIFACT_ROOT: /mlflow/artifacts
+    ports:
+      - "${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:5000/health')\" || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+    restart: unless-stopped
+
+  mlflow-serving:
+    build:
+      context: ./mlflow
+      dockerfile: Dockerfile.serving
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-2.17.2}
+    image: gpu-lakehouse-mlflow-serving:${MLFLOW_VERSION:-2.17.2}
+    container_name: gpu-mlflow-serving
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_started
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_SERVING_PORT: "5001"
+      MODEL_NAME: pod_failure_classifier
+      MODEL_STAGE: Production
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+    ports:
+      - "${MLFLOW_SERVING_PORT:-5001}:5001"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts:ro
+      - ./mlflow:/opt/app/mlflow:ro
+      - ./spark:/opt/app/spark:ro
+      - ./notebooks:/opt/app/notebooks
+      - ./exports:/opt/app/exports
+    restart: unless-stopped
+
   superset:
     build:
       context: .
@@ -283,6 +353,8 @@ services:
     image: gpu-lakehouse-superset:3.1.3
     container_name: gpu-superset
     depends_on:
+      mlflow:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       spark-thrift:
@@ -326,6 +398,8 @@ services:
     image: gpu-lakehouse-streamlit:1.0
     container_name: gpu-streamlit
     depends_on:
+      mlflow:
+        condition: service_healthy
       spark-thrift:
         condition: service_started
       superset:
@@ -335,10 +409,14 @@ services:
       SPARK_THRIFT_PORT: "10000"
       SPARK_THRIFT_USER: ${SUPERSET_ADMIN_USER:-admin}
       SUPERSET_PUBLIC_URL: ${SUPERSET_PUBLIC_URL:-http://localhost:8088}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_SERVING_URL: http://mlflow-serving:5001
+      ML_INPUT_SCHEMA_PATH: /opt/streamlit/exports/reports/ml_input_schema.json
     ports:
       - "${STREAMLIT_PORT:-8501}:8501"
     volumes:
       - ./streamlit:/opt/streamlit
+      - ./exports:/opt/streamlit/exports:ro
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8501/_stcore/health')\" || exit 1"]
       interval: 15s
@@ -394,3 +472,4 @@ volumes:
   seaweed_data:
   airflow_logs:
   nextcloud_data:
+  mlflow_artifacts:

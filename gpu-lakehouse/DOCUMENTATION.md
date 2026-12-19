@@ -9,7 +9,8 @@
 | Processing | Apache Spark 3.5 + Apache Iceberg 1.5 (Hadoop catalog) |
 | Storage | SeaweedFS S3-compatible object store |
 | Orchestration | Apache Airflow 2.9 (`silver_to_gold` DAG) |
-| Serving | Spark Thrift Server, Streamlit, Apache Superset |
+| Serving | Spark Thrift Server, MLflow, Streamlit, Apache Superset |
+| ML | Spark MLlib + MLflow 2.17.2 tracking, registry and model serving |
 | Sharing | Nextcloud over WebDAV |
 
 ---
@@ -42,6 +43,9 @@ questions:
    under explicit and flexible GPU constraints.
 3. **Is the pool oversubscribed?** Supply (node GPU capacity) versus demand
    (cumulative pod GPU requests) per GPU model.
+4. **Which pods are at risk of failing?** A Spark MLlib classifier tracked and
+   served through MLflow scores pod failure risk from Silver lifecycle and
+   resource features.
 
 The logical data model follows a **Medallion architecture** (Bronze → Silver →
 Gold). PostgreSQL is the simulated operational source, Debezium and Kafka
@@ -81,7 +85,13 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
    `hive://spark-thrift:10000/lakehouse`. Streamlit queries it through a raw
    PyHive connection; Superset reaches it through its SQLAlchemy/PyHive
    dialect. Both read the same Iceberg tables.
-8. **Share** — `spark/export_assets.py` writes CSV/YAML extracts into
+8. **ML** — `notebooks/02_ml_pod_failure.ipynb` reads Silver `fct_pods`,
+   trains three Spark MLlib classifiers with `CrossValidator`, logs every run
+   to MLflow (`http://mlflow:5000`), and registers the best as
+   `pod_failure_classifier` in stage `Production`. The `mlflow-serving`
+   container serves predictions at `http://mlflow-serving:5001/invocations`
+   to the Streamlit **ML Predict** page.
+9. **Share** — `spark/export_assets.py` writes CSV/YAML extracts into
    `exports/`; `opencloud/export_gold.py` refreshes only the three Gold CSVs
    through the Thrift Server. Both feed the optional Nextcloud WebDAV sync.
 
@@ -103,6 +113,12 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
 - **Filters are defensive.** Empty sidebar selections add no predicate, so the
   generated `WHERE` clause defaults to `1=1`; a date filter is applied only
   when the queried table exposes a real timestamp column.
+- **ML serving contract.** The notebook writes
+  `exports/reports/ml_input_schema.json` (also copied to
+  `s3a://lakehouse-warehouse/ml/input_schema.json`) with the exact serving
+  column order. Predictions use the `Production` stage of
+  `pod_failure_classifier`, pinned to MLflow `2.17.2`, and return the class
+  label plus both class probabilities.
 
 ---
 
@@ -122,6 +138,8 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
 | `spark` | custom `gpu-lakehouse-spark:3.5` | Batch/streaming Spark jobs, notebooks | 8081 (UI), 7077 |
 | `airflow` | custom `apache/airflow:2.9.3-python3.11` | Scheduler + web UI; LocalExecutor | 8082 → 8080 |
 | `spark-thrift` | same Spark image | Hive/Spark Thrift endpoint for BI tools | 10000 |
+| `mlflow` | custom `python:3.11-slim` | MLflow tracking server, model registry, artifact proxy; Postgres `mlflow_meta`; volume `mlflow_artifacts` | 5000 |
+| `mlflow-serving` | custom from `gpu-lakehouse-spark:3.5` | Waits for Production `pod_failure_classifier`; serves `/invocations` | 5001 |
 | `superset` | custom `apache/superset:3.1.3` | Deep-dive dashboards | 8088 |
 | `streamlit` | custom `python:3.11-slim` | Primary user application | 8501 |
 | `nextcloud` | `nextcloud:29-apache` | WebDAV sharing of `exports/` | 8085 |
@@ -172,6 +190,10 @@ flowchart LR
         THRIFT --> EXPORTGOLD["export_gold.py"]
         EXPORT --> NC["Nextcloud :8085<br/>WebDAV /exports"]
         EXPORTGOLD --> NC
+        ICE -->|"Silver fct_pods"| MLN["02_ml_pod_failure.ipynb<br/>Spark MLlib CrossValidator"]
+        MLN --> MLF["MLflow :5000<br/>tracking + registry"]
+        MLF --> MLS["mlflow-serving :5001<br/>models:/.../Production"]
+        MLS --> STREAMLIT
     end
 ```
 
@@ -209,7 +231,10 @@ flowchart LR
 | `s3a://lakehouse-warehouse/iceberg/` | Iceberg warehouse for `lakehouse.bronze`, `.silver`, `.gold` |
 | `s3a://lakehouse-checkpoints/` | Structured Streaming checkpoints |
 | `s3a://lakehouse-bronze\|silver\|gold/` | Provisioned layer buckets for organized exports/extracts |
-| `./exports/` | Host-visible artifacts (CSV, YAML, SQL, PNG) |
+| `s3a://lakehouse-warehouse/ml/input_schema.json` | Exact serving input column order published by the notebook |
+| Postgres `mlflow_meta` | MLflow experiment/run metadata and model registry |
+| Docker volume `mlflow_artifacts` | MLflow artifact store (`/mlflow/artifacts`) behind the `mlflow-artifacts:/` proxy |
+| `./exports/` | Host-visible artifacts (CSV, YAML, SQL, PNG, `reports/ml_input_schema.json`) |
 
 Iceberg tables use format version 2 and a Hadoop catalog named `lakehouse`.
 All tables are addressed as `<catalog>.<namespace>.<table>`, e.g.
@@ -713,7 +738,8 @@ timestamp (`window_ts`), never to Silver `creation_time`.
 | **2. Scheduling** | Pod-phase distribution; queue-wait histogram; run-duration box plot by QoS; P50/P95 queue wait by QoS | Exposes queue bottlenecks and QoS-level latency; reveals failed/pending share of the fleet |
 | **3. Pool Supply vs Demand** | Grouped bars of capacity vs pinned vs flexible demand per model; utilization-ratio heatmap across pipeline runs | Flags structurally oversubscribed GPU models and tracks how pressure evolves between runs |
 | **4. Eligibility** | Candidate-node histogram; demand-class distribution; eligibility rate per allowed GPU model | Shows whether pending work is placeable; highlights model/capacity gaps |
-| **5. Superset Embedded** | Three 900px Superset dashboards embedded as iframes, with captions | Provides a single entry point to the deep-dive layer while stating that interactive filters live in Superset |
+| **5. ML Predict** | Existing-pod lookup and manual feature form; calls MLflow serving `/invocations`; compares recent MLflow runs | Turns the model registry into an interactive pod failure-risk tool with class probabilities |
+| **6. Superset Embedded** | Three 900px Superset dashboards embedded as iframes, with captions | Provides a single entry point to the deep-dive layer while stating that interactive filters live in Superset |
 
 Filter scope by page:
 
@@ -726,6 +752,11 @@ Filter scope by page:
   to Gold; the heatmap deliberately spans all pipeline runs.
 - **Eligibility** applies `gpu_constraint_type` and the `window_ts` date range
   to Gold; the per-model chart additionally joins the Silver bridge.
+- **ML Predict** reads Silver `fct_pods` for pod lookup, reads
+  `exports/reports/ml_input_schema.json` for the serving column order, and
+  calls `http://mlflow-serving:5001/invocations`; it also queries MLflow at
+  `http://mlflow:5000` for recent runs. Sidebar Gold filters do not restrict
+  the prediction form.
 
 The FinOps "cost over time" chart joins the latest FinOps snapshot to Silver
 `fct_pods` on `pod_name` and groups by `to_date(creation_time)`. Because
@@ -772,7 +803,45 @@ page is built on **Silver lifecycle metrics**. The two are complementary:
 eligibility asks *can this pod be placed?*, while scheduling asks *how long
 did it wait and how long did it run?*
 
-### 5.5 Decision Support Value
+### 5.5 Machine Learning — Pod Failure Prediction (`http://localhost:8501/ML_Predict`)
+
+The ML pipeline reads `lakehouse.silver.fct_pods` and predicts whether a pod
+ends in phase `Failed` (`label = 1` when `pod_phase = 'Failed'`, otherwise `0`;
+the notebook documents the optional terminal-phase variant `Failed` vs
+`Succeeded`).
+
+- **Features:** numeric `cpu_milli`, `memory_mib`, `num_gpu`,
+  `effective_gpu_units`, `allowed_model_count`, `queue_wait_sec` (coalesced to
+  0), and `run_duration_sec` (coalesced to 0); categorical `qos` and
+  `gpu_constraint_type`. Rows with null label or categoricals are dropped and
+  remaining numeric gaps are filled with 0.
+- **Candidates:** `LogisticRegression`, `RandomForestClassifier`, and
+  `GBTClassifier`, each tuned with 3-fold `CrossValidator` against AUC:
+  Logistic `regParam=[0.01, 0.1]` and `elasticNetParam=[0.0, 0.5]`; Random
+  Forest `numTrees=[50, 100]` and `maxDepth=[5, 10]`; GBT
+  `maxIter=[20, 40]` and `maxDepth=[3, 5]`. Preprocessing uses `StringIndexer`
+  + `OneHotEncoder` and a `StandardScaler` over numeric features.
+- **Tracking:** every candidate logs one run in experiment `gpu-pod-failure`
+  with params and test AUC, accuracy, F1, weighted precision, and weighted
+  recall. The best model by test AUC (F1 fallback) is registered as
+  `pod_failure_classifier` in stage `Production`.
+- **Serving model:** MLflow's built-in Spark pyfunc wrapper returns only the
+  class label, so the notebook logs the Spark `PipelineModel` and registers a
+  thin `mlflow.pyfunc` wrapper (`mlflow/pod_failure_model.py`) returning
+  `prediction`, `failed_probability`, and `not_failed_probability`.
+- **Payload contract:** `{"dataframe_split": {"columns": [...], "data":
+  [[...]]}}` with the exact column order written to
+  `exports/reports/ml_input_schema.json` and copied to
+  `s3a://lakehouse-warehouse/ml/input_schema.json`.
+- **Streamlit ML Predict page:** Section A loads an existing pod from Silver
+  and fills the form; Section B submits a panel of manual features to
+  `http://mlflow-serving:5001/invocations`; Section C lists recent MLflow runs
+  from the experiment REST API for comparison.
+- **Version note:** the stack pins MLflow `2.17.2` and stage `Production`. If
+  upgraded to MLflow 3.x, use a registry alias such as `champion` consistently
+  in the notebook, `mlflow/start_serving.sh`, and the Streamlit page.
+
+### 5.6 Decision Support Value
 
 - **Wasted or concentrated spend:** top-pod and per-model spend isolate the
   workloads and hardware classes that dominate the bill; the QoS breakdown
@@ -841,7 +910,16 @@ make airflow-trigger   # trigger silver_to_gold immediately
 # 6) Serving
 docker compose up -d spark-thrift superset streamlit
 
-# 7) Sharing
+# 7) ML (build, track/train headless, serve, refresh Streamlit)
+docker compose build mlflow mlflow-serving
+docker compose up -d mlflow
+docker compose run --rm --entrypoint bash mlflow-serving -lc \
+  "cd /opt/app && /opt/venv/bin/jupyter-nbconvert --to markdown --execute --stdout --ExecutePreprocessor.timeout=1800 notebooks/02_ml_pod_failure.ipynb"
+docker compose up -d mlflow-serving
+docker compose build streamlit
+docker compose up -d --force-recreate streamlit
+
+# 8) Sharing
 docker compose up -d nextcloud
 make exports
 make sync-exports
@@ -866,6 +944,8 @@ remains a manual bulk fallback (`docker compose run --rm loader python
 | Spark UI | `http://localhost:8081` | — |
 | Airflow | `http://localhost:8082` | `admin` / `admin` (`AIRFLOW_ADMIN_*`) |
 | Spark Thrift | `spark-thrift:10000` | — |
+| MLflow | `http://localhost:5000` | — (`mlflow` container, Postgres `mlflow_meta`) |
+| MLflow Serving | `http://localhost:5001` | — (`POST /invocations`) |
 | Superset | `http://localhost:8088` | `admin` / `admin` (`SUPERSET_ADMIN_*`) |
 | Streamlit | `http://localhost:8501` | — |
 | Nextcloud | `http://localhost:8085` | `admin` / `admin` (`NEXTCLOUD_ADMIN_*`) |
@@ -886,10 +966,21 @@ Expected dashboard URLs:
 - `http://localhost:8088/superset/dashboard/cluster-health/`
 - `http://localhost:8088/superset/dashboard/pool-supply-demand/`
 
-The Streamlit application is at `http://localhost:8501`; its last page embeds
-the three dashboards. After a new Airflow run, press **Refresh data** in the
-Streamlit sidebar (or wait for the 60-second cache to expire) to read the new
-Gold snapshot.
+The Streamlit application is at `http://localhost:8501`; its ML Predict page
+calls MLflow serving, and its Superset Embedded page embeds the three
+dashboards. After a new Airflow run, press **Refresh data** in the Streamlit
+sidebar (or wait for the 60-second cache to expire) to read the new Gold
+snapshot.
+
+ML verification:
+
+```bash
+curl -fsS http://localhost:5000/health
+curl -fsS http://localhost:5001/health
+```
+
+A ready serving endpoint returns `OK`; if `mlflow-serving` is still waiting,
+run the notebook first so `pod_failure_classifier` has a `Production` version.
 
 ### 6.6 Operational Notes
 
@@ -906,6 +997,46 @@ Gold snapshot.
 - The pipeline is a local development stack: plaintext Kafka/S3, default
   credentials, and `TALISMAN_ENABLED=False` in Superset. Harden these before
   any shared deployment.
+
+### 6.7 ML Pipeline Commands and Notes
+
+Build the MLflow server image and start tracking:
+
+```bash
+docker compose build mlflow mlflow-serving
+docker compose up -d mlflow
+```
+
+Run the notebook headless (do not start `mlflow-serving` before a registered
+model exists, because its entrypoint waits for stage `Production`):
+
+```bash
+docker compose run --rm --entrypoint bash mlflow-serving -lc \
+  "cd /opt/app && /opt/venv/bin/jupyter-nbconvert --to markdown --execute --stdout --ExecutePreprocessor.timeout=1800 notebooks/02_ml_pod_failure.ipynb"
+```
+
+The one-off container uses the serving image (PySpark + MLflow + nbconvert)
+and the mounted `notebooks`, `exports`, and `mlflow` directories. After the
+notebook registers `pod_failure_classifier`, start serving and refresh
+Streamlit:
+
+```bash
+docker compose up -d mlflow-serving
+docker compose build streamlit
+docker compose up -d --force-recreate streamlit
+```
+
+- MLflow server: `--backend-store-uri` points at Postgres `mlflow_meta`;
+  `--default-artifact-root mlflow-artifacts:/` makes clients upload artifacts
+  through the server, and `--artifacts-destination /mlflow/artifacts` stores
+  them on the shared `mlflow_artifacts` volume.
+- `mlflow-serving` runs `mlflow models serve -m models:/pod_failure_classifier/Production
+  --env-manager=local` and exposes `POST http://localhost:5001/invocations`.
+- If MLflow returns a 404 for the model, run the notebook or restart
+  `mlflow-serving`; if Streamlit shows the fallback schema warning, check that
+  `exports/reports/ml_input_schema.json` exists.
+- MLflow is pinned to `2.17.2` (stage-based registry). For MLflow 3.x, switch
+  all consumers to alias `champion`.
 
 ---
 

@@ -1,4 +1,4 @@
-"""Capture one PNG per Streamlit page (Phase 9).
+"""Capture one PNG per Streamlit page (Phase 9 and Phase 12 ML).
 
 Optional: requires Playwright on the host/one-shot container.
 
@@ -19,6 +19,7 @@ PAGES = [
     ("scheduling", "/Scheduling"),
     ("pool_supply_demand", "/Pool_Supply_Demand"),
     ("eligibility", "/Eligibility"),
+    ("ml_predict", "/ML_Predict"),
     ("superset_embedded", "/Superset_Embedded"),
 ]
 
@@ -30,7 +31,7 @@ def main() -> int:
         print(
             "Playwright is not installed. Install it with:\n"
             "  pip install playwright && playwright install chromium\n"
-            "or screenshot the six pages manually into "
+            "or screenshot the pages manually into "
             "exports/dashboard_snapshots/streamlit/.",
             file=sys.stderr,
         )
