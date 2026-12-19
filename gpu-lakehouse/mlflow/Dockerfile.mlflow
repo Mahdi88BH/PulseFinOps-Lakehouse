@@ -1,0 +1,28 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+ARG MLFLOW_VERSION=2.17.2
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Fallback if SQLAlchemy 2.x remains incompatible: the MLflow import fix is in MLflow >=3.9.0.
+RUN pip install --no-cache-dir \
+      "mlflow==${MLFLOW_VERSION}" \
+      "sqlalchemy>=2.0,<2.1" \
+      "alembic<1.17" \
+      boto3 \
+      psycopg2-binary
+
+WORKDIR /mlflow
+
+COPY start_mlflow.sh /opt/mlflow/start_mlflow.sh
+RUN chmod +x /opt/mlflow/start_mlflow.sh
+
+EXPOSE 5000
+
+ENTRYPOINT ["/opt/mlflow/start_mlflow.sh"]

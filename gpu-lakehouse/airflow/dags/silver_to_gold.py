@@ -1,6 +1,7 @@
-"""DAG silver_to_gold: rebuild Silver, run the DQ gate, rebuild Gold.
+"""DAG silver_to_gold: ingest Bronze, rebuild Silver, run DQ, rebuild Gold.
 
 Flow (every 15 minutes):
+  bronze  -> spark-submit streaming_bronze.py --prefix pgserver --bootstrap kafka:29092
   silver  -> spark-submit silver_build.py
   dq_gate -> spark-submit dq_gate.py           (Silver checks; Gold if present)
   gold    -> spark-submit gold_build.py
@@ -35,14 +36,26 @@ default_args = {
 
 with DAG(
     dag_id="silver_to_gold",
-    description="Silver rebuild -> DQ gate -> Gold rebuild (+ post-Gold DQ)",
+    description=(
+        "Bronze ingest -> Silver rebuild -> DQ gate -> Gold rebuild "
+        "(+ post-Gold DQ)"
+    ),
     start_date=datetime(2024, 1, 1),
     schedule="*/15 * * * *",
     catchup=False,
     max_active_runs=1,
     default_args=default_args,
-    tags=["gpu-lakehouse", "silver", "gold"],
+    tags=["gpu-lakehouse", "bronze", "silver", "gold"],
 ) as dag:
+    bronze = BashOperator(
+        task_id="bronze",
+        bash_command=_submit(
+            "streaming_bronze.py",
+            "--prefix pgserver --bootstrap kafka:29092",
+        ),
+        append_env=True,
+    )
+
     silver = BashOperator(
         task_id="silver",
         bash_command=_submit("silver_build.py"),
@@ -65,11 +78,4 @@ with DAG(
         append_env=True,
     )
 
-    ml_predict = BashOperator(
-        task_id="ml_predict",
-        bash_command=_submit("ml_predict.py"),
-        append_env=True,
-        env={"ML_ARTIFACTS_DIR": os.getenv("ML_ARTIFACTS_DIR", "/opt/app/ml_artifacts")},
-    )
-
-    silver >> dq_gate >> gold >> ml_predict
+    bronze >> silver >> dq_gate >> gold

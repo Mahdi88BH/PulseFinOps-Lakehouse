@@ -77,7 +77,8 @@ links = [
     ("pages/2_Scheduling.py", "Scheduling — phases, queue wait, run durations"),
     ("pages/3_Pool_Supply_Demand.py", "Pool supply vs demand — capacity and utilization"),
     ("pages/4_Eligibility.py", "Eligibility — candidate nodes and demand classes"),
-    ("pages/5_Superset_Embedded.py", "Superset embedded — Deep-dive dashboards"),
+    ("pages/5_ML_Predict.py", "ML — pod failure risk prediction with MLflow"),
+    ("pages/6_Superset_Embedded.py", "Superset embedded — Deep-dive dashboards"),
 ]
 for target, label in links:
     try:

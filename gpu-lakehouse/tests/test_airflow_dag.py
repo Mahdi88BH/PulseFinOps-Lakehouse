@@ -61,10 +61,11 @@ def _load_dag():
 
 def test_task_order_and_edges():
     tasks, _ = _load_dag()
-    assert [t.task_id for t in tasks] == ["silver", "dq_gate", "gold"]
-    assert tasks[0].downstream == ["dq_gate"]
-    assert tasks[1].downstream == ["gold"]
-    assert tasks[2].downstream == []
+    assert [t.task_id for t in tasks] == ["bronze", "silver", "dq_gate", "gold"]
+    assert tasks[0].downstream == ["silver"]
+    assert tasks[1].downstream == ["dq_gate"]
+    assert tasks[2].downstream == ["gold"]
+    assert tasks[3].downstream == []
 
 
 def test_schedule_and_commands():
@@ -72,6 +73,9 @@ def test_schedule_and_commands():
     assert dag.kwargs["schedule"] == "*/15 * * * *"
     assert dag.kwargs["max_active_runs"] == 1
     commands = {t.task_id: t.bash_command for t in tasks}
+    assert "streaming_bronze.py" in commands["bronze"]
+    assert "--prefix pgserver" in commands["bronze"]
+    assert "--bootstrap kafka:29092" in commands["bronze"]
     assert "silver_build.py" in commands["silver"]
     assert "dq_gate.py" in commands["dq_gate"]
     assert commands["dq_gate"].find("--require-gold") == -1

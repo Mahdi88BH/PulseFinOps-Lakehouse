@@ -5,7 +5,7 @@
 ```
  Alibaba CSVs (data/*.csv)
         │
-        │  scripts/load_all.py -> scripts/data_loading.py
+        │  scripts/live_stream_loader.py (startup) / load_all.py (fallback)
         ▼
  ┌──────────────────────────────┐
  │ Postgres 16                  │  openb_node, openb_pod
@@ -16,7 +16,7 @@
                  ▼
  ┌──────────────────────────────┐        ┌───────────────────────────┐
  │ Debezium Connect 2.7         │───────▶│ Kafka (KRaft, no ZK)      │
- │ decimal.handling.mode=string │        │ topics: public.openb_*    │
+ │ decimal.handling.mode=string │        │ topics: pgserver.public.* │
  └──────────────────────────────┘        └─────────────┬─────────────┘
                                                        │ readStream
                                                        ▼
@@ -54,13 +54,15 @@
 | Component        | Tech / image              | Role                                                    | Port(s)                | Phase |
 |------------------|---------------------------|---------------------------------------------------------|------------------------|-------|
 | Postgres         | postgres:16               | Source OLTP tables + Airflow/Superset metadata DBs      | 5432                   | 1     |
-| Loader           | custom (scripts/)         | CSV → Postgres (`executemany`, dedupe, coercion)        | —                      | 1     |
+| Loader           | custom (scripts/)         | Streaming CSV → Postgres (`live_stream_loader.py`); `load_all.py` fallback | —            | 1     |
 | Kafka            | confluentinc/cp-kafka:7.5.0 (KRaft) | CDC event bus                                  | 9092                   | 2     |
 | Debezium Connect | quay.io/debezium/connect:2.7.4.Final | pgoutput → Kafka, slot `dbz_slot`              | 8083                   | 2     |
+| Connect Init     | curlimages/curl:latest    | Auto-register `pg-connector` from `debezium/connector.json` | —                  | 2     |
+| Redpanda Console | docker.redpanda.com/redpandadata/console:v2.4.6 | Live CDC topic browser | 8086                | 11    |
 | SeaweedFS        | chrislusf/seaweedfs       | S3 object store / Iceberg warehouse                     | 8333 / 9333 / 8080 / 8888 | 3  |
 | Spark            | apache/spark:3.5.0 custom | Batch + structured streaming, Iceberg 1.5               | 8081 (host UI), 7077   | 3     |
 | Spark Thrift     | same Spark image          | Single query engine for UI/BI                           | 10000                  | 8     |
-| Airflow          | apache/airflow:2.9        | Orchestrate silver → DQ gate → gold (`*/15`)            | 8080 (host 8082)       | 7     |
+| Airflow          | apache/airflow:2.9        | Orchestrate bronze → silver → DQ gate → gold (`*/15`)    | 8080 (host 8082)       | 7     |
 | Superset         | apache/superset:3.x       | Embedded deep-dive dashboards                           | 8088                   | 8     |
 | Streamlit        | python:3.11 custom        | Primary UI (native Gold queries + Superset iframes)     | 8501                   | 9     |
 | OpenCloud        | Nextcloud / WebDAV        | Artifact sharing                                        | 8080/WebDAV            | 10    |

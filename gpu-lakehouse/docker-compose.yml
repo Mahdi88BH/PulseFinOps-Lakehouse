@@ -1,11 +1,12 @@
 # Services are added incrementally per phase:
-#   Phase 1  -> postgres + loader
-#   Phase 2  -> kafka (KRaft) + debezium-connect
+#   Phase 1  -> postgres + streaming loader (incremental hydration)
+#   Phase 2  -> kafka (KRaft) + debezium-connect + connect-init
 #   Phase 3  -> seaweedfs + spark   (this file)
 #   Phase 7  -> airflow
 #   Phase 8  -> spark-thrift + superset
 #   Phase 9  -> streamlit
-#   Optional -> jupyter (profile: ml)
+#   Phase 11 -> redpanda-console (live CDC demo UI)
+#   Phase 12 -> mlflow + mlflow-serving (ML tracking and prediction API)
 name: gpu-lakehouse
 
 services:
@@ -42,6 +43,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      connect-init:
+        condition: service_completed_successfully
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
@@ -49,6 +52,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       DATA_DIR: /app/data
+    command: ["python", "/app/scripts/live_stream_loader.py", "--mode", "upsert", "--delay", "${LIVE_LOAD_DELAY:-0.01}", "--mutate-every", "0"]
     restart: "no"
 
   kafka:
@@ -104,6 +108,44 @@ services:
       timeout: 5s
       retries: 18
 
+  connect-init:
+    image: curlimages/curl:latest
+    container_name: gpu-connect-init
+    depends_on:
+      debezium-connect:
+        condition: service_healthy
+    volumes:
+      - ./debezium:/debezium:ro
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until curl -sf http://debezium-connect:8083/connectors >/dev/null; do
+          echo "waiting for Debezium Connect...";
+          sleep 2;
+        done
+        if curl -sf http://debezium-connect:8083/connectors/pg-connector >/dev/null; then
+          echo "connector exists";
+        else
+          curl -sf -X POST \
+            -H "Content-Type: application/json" \
+            --data @/debezium/connector.json \
+            http://debezium-connect:8083/connectors || true;
+        fi
+        exit 0
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.4.6
+    container_name: gpu-redpanda-console
+    depends_on:
+      kafka:
+        condition: service_started
+    environment:
+      KAFKA_BROKERS: kafka:29092
+    ports:
+      - "8086:8080"
+    restart: unless-stopped
+
   seaweedfs:
     image: chrislusf/seaweedfs
     container_name: gpu-seaweedfs
@@ -137,6 +179,8 @@ services:
       AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
       AWS_REGION: ${S3_REGION:-us-east-1}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_SERVING_URL: http://mlflow-serving:5001
     ports:
       - "8081:8080"   # Spark master UI (SeaweedFS filer keeps 8080)
       - "7077:7077"
@@ -182,6 +226,9 @@ services:
       SPARK_SUBMIT_BIN: spark-submit
       SPARK_APP_DIR: /opt/app/spark
       SPARK_MASTER_URL: "local[*]"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      TOPIC_PREFIX: pgserver
+      CHECKPOINT_BASE: s3a://lakehouse-checkpoints
     ports:
       - "${AIRFLOW_PORT:-8082}:8080"
     volumes:
@@ -204,6 +251,8 @@ services:
     image: gpu-lakehouse-spark:3.5
     container_name: gpu-spark-thrift
     depends_on:
+      mlflow:
+        condition: service_healthy
       seaweedfs:
         condition: service_started
       s3-init:
@@ -225,11 +274,76 @@ services:
       - ./spark:/opt/app/spark
     entrypoint: ["/bin/bash", "/opt/app/spark/start_thrift.sh"]
     healthcheck:
-      test: ["CMD", "bash", "-lc", "echo > /dev/tcp/127.0.0.1/10000"]
+      test: ["CMD-SHELL", "(exec 3<>/dev/tcp/127.0.0.1/10000) || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 30
       start_period: 90s
+    restart: unless-stopped
+
+  mlflow:
+    build:
+      context: ./mlflow
+      dockerfile: Dockerfile.mlflow
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-2.17.2}
+    image: gpu-lakehouse-mlflow:${MLFLOW_VERSION:-2.17.2}
+    container_name: gpu-mlflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/mlflow_meta
+      MLFLOW_ARTIFACT_ROOT: /mlflow/artifacts
+    ports:
+      - "${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:5000/health')\" || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+    restart: unless-stopped
+
+  mlflow-serving:
+    build:
+      context: ./mlflow
+      dockerfile: Dockerfile.serving
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-2.17.2}
+    image: gpu-lakehouse-mlflow-serving:${MLFLOW_VERSION:-2.17.2}
+    container_name: gpu-mlflow-serving
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_started
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_SERVING_PORT: "5001"
+      MODEL_NAME: pod_failure_classifier
+      MODEL_STAGE: Production
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      AWS_REGION: ${S3_REGION:-us-east-1}
+    ports:
+      - "${MLFLOW_SERVING_PORT:-5001}:5001"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts:ro
+      - ./mlflow:/opt/app/mlflow:ro
+      - ./spark:/opt/app/spark:ro
+      - ./notebooks:/opt/app/notebooks
+      - ./exports:/opt/app/exports
     restart: unless-stopped
 
   superset:
@@ -239,6 +353,8 @@ services:
     image: gpu-lakehouse-superset:3.1.3
     container_name: gpu-superset
     depends_on:
+      mlflow:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       spark-thrift:
@@ -282,6 +398,8 @@ services:
     image: gpu-lakehouse-streamlit:1.0
     container_name: gpu-streamlit
     depends_on:
+      mlflow:
+        condition: service_healthy
       spark-thrift:
         condition: service_started
       superset:
@@ -291,10 +409,14 @@ services:
       SPARK_THRIFT_PORT: "10000"
       SPARK_THRIFT_USER: ${SUPERSET_ADMIN_USER:-admin}
       SUPERSET_PUBLIC_URL: ${SUPERSET_PUBLIC_URL:-http://localhost:8088}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_SERVING_URL: http://mlflow-serving:5001
+      ML_INPUT_SCHEMA_PATH: /opt/streamlit/exports/reports/ml_input_schema.json
     ports:
       - "${STREAMLIT_PORT:-8501}:8501"
     volumes:
       - ./streamlit:/opt/streamlit
+      - ./exports:/opt/streamlit/exports:ro
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8501/_stcore/health')\" || exit 1"]
       interval: 15s
@@ -344,32 +466,10 @@ services:
         aws --endpoint-url http://seaweedfs:8333 s3 ls
     restart: "no"
 
-  jupyter:
-    image: quay.io/jupyter/scipy-notebook:latest
-    container_name: gpu-jupyter
-    profiles: ["ml"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      ML_ARTIFACTS_DIR: /opt/ml
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGDATABASE: ${POSTGRES_DB:-alibaba_db}
-      PGUSER: ${POSTGRES_USER:-postgres}
-      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-    ports:
-      - "${JUPYTER_PORT:-8888}:8888"
-    volumes:
-      - ./notebooks:/home/jovyan/work
-      - ./ml_artifacts:/opt/ml
-      - ./data:/opt/app/data:ro
-    command: ["start-notebook.py", "--ServerApp.token=", "--ServerApp.password="]
-    restart: unless-stopped
-
 volumes:
   pg_data:
   kafka_data:
   seaweed_data:
   airflow_logs:
   nextcloud_data:
+  mlflow_artifacts:
