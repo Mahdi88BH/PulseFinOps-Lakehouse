@@ -20,7 +20,7 @@ space.
         ┌────────────────────┐
         │  Alibaba CSV files │  (data/*.csv)
         └─────────┬──────────┘
-                  │ load_all.py / data_loading.py
+                  │ live_stream_loader.py (startup) / load_all.py (fallback)
                   ▼
         ┌────────────────────┐
         │  Postgres 16       │  openb_node, openb_pod
@@ -94,22 +94,29 @@ fan-out join.
 | Phase | Command / action |
 |-------|------------------|
 | 0  | `find . -maxdepth 3 \| sort` (scaffold only) |
-| 1  | `docker compose up -d postgres` then `docker compose run --rm loader` |
-| 2  | `docker compose up -d kafka debezium-connect` then `bash debezium/register-connector.sh` |
+| 1  | `docker compose up -d postgres kafka debezium-connect connect-init loader` (or `docker compose up -d`): `loader` hydrates incrementally via `live_stream_loader.py` (`LIVE_LOAD_DELAY`, default `0.01`) |
+| 2  | Automatic via `connect-init` (registers `pg-connector`); manual fallback: `bash debezium/register-connector.sh` |
 | 3  | `docker compose up -d seaweedfs spark` then run `notebooks/01_test_pyspark.ipynb` |
 | 4  | `docker compose exec spark spark-submit .../streaming_bronze.py` |
 | 5  | `docker compose exec spark spark-submit .../silver_build.py` |
 | 6  | `docker compose exec spark spark-submit .../gold_build.py` |
-| 7  | `docker compose up -d airflow` (UI :8082, DAG `silver_to_gold`, `*/15`); trigger with `make airflow-trigger` |
+| 7  | `docker compose up -d airflow` (UI :8082, DAG `silver_to_gold` runs `bronze -> silver -> dq_gate -> gold`, `*/15`); trigger with `make airflow-trigger` |
 | 8  | `docker compose up -d spark-thrift superset` (dashboards + Thrift :10000) |
 | 9  | `docker compose up -d streamlit` (UI :8501, embeds Superset) |
 | 10 | `docker compose up -d opencloud` (or `./exports` + WebDAV sync) |
+
+`load_all.py` remains available as a manual bulk fallback, but is not run by
+`docker compose up`: `docker compose run --rm loader python /app/scripts/load_all.py`.
+Set `LIVE_LOAD_DELAY=0.3` for a slower live demo in Redpanda Console.
 
 ## Ports
 
 | Service         | Port  |
 |-----------------|-------|
 | Postgres        | 5432  |
+| Kafka           | 9092  |
+| Debezium Connect| 8083  |
+| Redpanda Console| 8086  |
 | SeaweedFS S3    | 8333  |
 | SeaweedFS master/filer/volume | 9333 / 8080 / 8888 |
 | Airflow         | 8082  |

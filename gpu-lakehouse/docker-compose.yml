@@ -1,10 +1,11 @@
 # Services are added incrementally per phase:
-#   Phase 1  -> postgres + loader
-#   Phase 2  -> kafka (KRaft) + debezium-connect
+#   Phase 1  -> postgres + streaming loader (incremental hydration)
+#   Phase 2  -> kafka (KRaft) + debezium-connect + connect-init
 #   Phase 3  -> seaweedfs + spark   (this file)
 #   Phase 7  -> airflow
 #   Phase 8  -> spark-thrift + superset
 #   Phase 9  -> streamlit
+#   Phase 11 -> redpanda-console (live CDC demo UI)
 name: gpu-lakehouse
 
 services:
@@ -41,6 +42,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      connect-init:
+        condition: service_completed_successfully
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
@@ -48,6 +51,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       DATA_DIR: /app/data
+    command: ["python", "/app/scripts/live_stream_loader.py", "--mode", "upsert", "--delay", "${LIVE_LOAD_DELAY:-0.01}", "--mutate-every", "0"]
     restart: "no"
 
   kafka:
@@ -102,6 +106,44 @@ services:
       interval: 10s
       timeout: 5s
       retries: 18
+
+  connect-init:
+    image: curlimages/curl:latest
+    container_name: gpu-connect-init
+    depends_on:
+      debezium-connect:
+        condition: service_healthy
+    volumes:
+      - ./debezium:/debezium:ro
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until curl -sf http://debezium-connect:8083/connectors >/dev/null; do
+          echo "waiting for Debezium Connect...";
+          sleep 2;
+        done
+        if curl -sf http://debezium-connect:8083/connectors/pg-connector >/dev/null; then
+          echo "connector exists";
+        else
+          curl -sf -X POST \
+            -H "Content-Type: application/json" \
+            --data @/debezium/connector.json \
+            http://debezium-connect:8083/connectors || true;
+        fi
+        exit 0
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.4.6
+    container_name: gpu-redpanda-console
+    depends_on:
+      kafka:
+        condition: service_started
+    environment:
+      KAFKA_BROKERS: kafka:29092
+    ports:
+      - "8086:8080"
+    restart: unless-stopped
 
   seaweedfs:
     image: chrislusf/seaweedfs
@@ -181,6 +223,9 @@ services:
       SPARK_SUBMIT_BIN: spark-submit
       SPARK_APP_DIR: /opt/app/spark
       SPARK_MASTER_URL: "local[*]"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      TOPIC_PREFIX: pgserver
+      CHECKPOINT_BASE: s3a://lakehouse-checkpoints
     ports:
       - "${AIRFLOW_PORT:-8082}:8080"
     volumes:

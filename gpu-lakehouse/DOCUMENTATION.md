@@ -52,17 +52,21 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
 
 ### 1.2 End-to-End Data Flow
 
-1. **Load** — `loader` copies the two reference CSVs into PostgreSQL
-   (`openb_node`, `openb_pod`). Both tables use `REPLICA IDENTITY FULL` so
-   Debezium can emit complete before/after images.
-2. **Capture** — Debezium Connect tails PostgreSQL logical replication and
+1. **Load** — `loader` hydrates PostgreSQL incrementally with
+   `scripts/live_stream_loader.py`: one interleaved node/pod row per cycle,
+   committed per row (upsert by primary key) so Debezium sees each WAL change.
+   Both tables use `REPLICA IDENTITY FULL` so Debezium can emit complete
+   before/after images. `scripts/load_all.py` remains a manual bulk fallback.
+2. **Capture** — `connect-init` registers the `pg-connector` Debezium connector
+   automatically; Debezium Connect tails PostgreSQL logical replication and
    publishes bare JSON envelopes to Kafka topics
-   `gpu.public.openb_node` and `gpu.public.openb_pod`.
+   `pgserver.public.openb_node` and `pgserver.public.openb_pod`.
 3. **Bronze** — `streaming_bronze.py` reads both topics with Spark Structured
    Streaming and appends the raw envelopes to
    `lakehouse.bronze.raw_gpu_nodes` / `lakehouse.bronze.raw_gpu_pods` using the
    `availableNow` micro-batch trigger. Checkpoints live under
-   `s3a://lakehouse-checkpoints/`.
+   `s3a://lakehouse-checkpoints/`. It runs as the first (`bronze`) task of the
+   `silver_to_gold` DAG and remains runnable manually via `make bronze`.
 4. **Silver** — `silver_build.py` parses the envelopes, deterministically
    de-duplicates CDC events, and produces `dim_nodes`, `dim_gpu_models`,
    `fct_pods`, and the normalized bridge table
@@ -109,9 +113,11 @@ Server provides a single SQL endpoint for the two user interfaces: Streamlit
 | Service | Image | Responsibility | Host port |
 |---|---|---|---|
 | `postgres` | `postgres:16` | Operational source; logical WAL; `openb_node` / `openb_pod` | 5432 |
-| `loader` | local build | One-shot CSV → PostgreSQL loader | — |
+| `loader` | local build | Incremental streaming CSV → PostgreSQL loader (`live_stream_loader.py`); `load_all.py` is a manual bulk fallback | — |
 | `kafka` | `confluentinc/cp-kafka:7.5.0` | KRaft broker for CDC topics | 9092 |
 | `debezium-connect` | `quay.io/debezium/connect:2.7.4.Final` | PostgreSQL logical-replication connector | 8083 |
+| `connect-init` | `curlimages/curl:latest` | One-shot automatic Debezium `pg-connector` registration | — |
+| `redpanda-console` | `docker.redpanda.com/redpandadata/console:v2.4.6` | Live Kafka/CDC topic browser | 8086 |
 | `seaweedfs` | `chrislusf/seaweedfs` | S3 gateway + master/volume/filer (`weed mini`) | 8333, 9333, 8080, 8888 |
 | `spark` | custom `gpu-lakehouse-spark:3.5` | Batch/streaming Spark jobs, notebooks | 8081 (UI), 7077 |
 | `airflow` | custom `apache/airflow:2.9.3-python3.11` | Scheduler + web UI; LocalExecutor | 8082 → 8080 |
@@ -131,12 +137,13 @@ flowchart LR
     subgraph Source
         CSV["cluster-trace-gpu-v2023 CSV"]
         PG[("PostgreSQL 16<br/>openb_node / openb_pod")]
-        CSV -->|"loader COPY"| PG
+        CSV -->|"live_stream_loader.py<br/>row-by-row commit"| PG
     end
 
     subgraph Ingestion
         PG -->|"logical WAL<br/>REPLICA IDENTITY FULL"| DBZ["Debezium Connect 2.7"]
-        DBZ --> KAFKA[("Kafka (cp-kafka 7.5.0, KRaft)<br/>gpu.public.openb_node<br/>gpu.public.openb_pod")]
+        CI["connect-init"] -.->|"registers pg-connector"| DBZ
+        DBZ --> KAFKA[("Kafka (cp-kafka 7.5.0, KRaft)<br/>pgserver.public.openb_node<br/>pgserver.public.openb_pod")]
     end
 
     subgraph Lakehouse
@@ -146,9 +153,11 @@ flowchart LR
     end
 
     subgraph Orchestration
-        AIRFLOW["Airflow 2.9<br/>silver_to_gold DAG"] --> SILVER["silver_build.py"]
+        AIRFLOW["Airflow 2.9<br/>silver_to_gold DAG"] --> BRONZETASK["streaming_bronze.py"]
+        AIRFLOW --> SILVER["silver_build.py"]
         AIRFLOW --> DQGATE["dq_gate.py"]
         AIRFLOW --> GOLD["gold_build.py"]
+        BRONZETASK --> ICE
         SILVER --> ICE
         DQGATE --> ICE
         GOLD --> ICE
@@ -170,9 +179,10 @@ flowchart LR
 
 - **Airflow DAG `silver_to_gold`** runs every 15 minutes
   (`schedule="*/15 * * * *"`, `catchup=False`, `max_active_runs=1`).
-  Dependency chain: `silver → dq_gate → gold`. The `gold` task runs
-  `gold_build.py` followed by `dq_gate.py --require-gold`, so the FinOps
-  invariant is enforced on the snapshot just written. Tasks shell out to
+  Dependency chain: `bronze → silver → dq_gate → gold`. The `bronze` task runs
+  `streaming_bronze.py --prefix pgserver --bootstrap kafka:29092`; the `gold`
+  task runs `gold_build.py` followed by `dq_gate.py --require-gold`, so the
+  FinOps invariant is enforced on the snapshot just written. Tasks shell out to
   `spark-submit --master 'local[*]'`.
 - **Spark Thrift Server** uses the same Iceberg catalog configuration as the
   batch jobs. PyHive connects with
@@ -222,7 +232,7 @@ with Kafka metadata:
 |---|---|---|
 | `kafka_key` | string | Kafka message key (primary key of the source row) |
 | `kafka_value` | string | Raw Debezium JSON envelope |
-| `topic` | string | `gpu.public.openb_node` or `gpu.public.openb_pod` |
+| `topic` | string | `pgserver.public.openb_node` or `pgserver.public.openb_pod` |
 | `partition` | int | Kafka partition |
 | `offset` | bigint | Kafka offset |
 | `kafka_ts` | timestamp | Broker timestamp |
@@ -800,17 +810,18 @@ cp .env.example .env
 
 All credentials are injected from `.env`. The SeaweedFS development IAM
 (`seaweedfs/s3.json`) is aligned with `S3_ACCESS_KEY` / `S3_SECRET_KEY`.
+`LIVE_LOAD_DELAY` controls the startup streaming hydration speed: `0.01`
+hydrates the ~9,675 rows in roughly 1–2 minutes, while `0.3` is a slow live
+demo for Redpanda Console.
 
 ### 6.3 Quick Start
 
 ```bash
-# 1) Source database and initial load
-docker compose up -d postgres
-docker compose run --rm loader
+# 1) Source database + incremental hydration + automatic connector registration
+docker compose up -d postgres kafka debezium-connect connect-init loader
 
-# 2) CDC pipeline
-docker compose up -d kafka debezium-connect
-bash debezium/register-connector.sh
+# 2) Manual bulk fallback only (not run automatically)
+# docker compose run --rm loader python /app/scripts/load_all.py
 
 # 3) Object storage and Spark
 docker compose up -d seaweedfs
@@ -837,8 +848,11 @@ make sync-exports
 make verify-opencloud
 ```
 
-Alternatively, `docker compose up -d` starts every long-running service, after
-which the one-shot `loader` and `s3-init` jobs can be run explicitly.
+Alternatively, `docker compose up -d` starts the streaming hydration path:
+`connect-init` registers `pg-connector`, then `loader` runs
+`live_stream_loader.py` and exits after the incremental load. `load_all.py`
+remains a manual bulk fallback (`docker compose run --rm loader python
+/app/scripts/load_all.py`). `s3-init` is still a one-shot bucket setup job.
 
 ### 6.4 Ports and Credentials
 
@@ -846,6 +860,7 @@ which the one-shot `loader` and `s3-init` jobs can be run explicitly.
 |---|---|---|
 | PostgreSQL | `localhost:5432` | `POSTGRES_USER` / `POSTGRES_PASSWORD` |
 | Debezium Connect | `http://localhost:8083` | — |
+| Redpanda Console | `http://localhost:8086` | — |
 | SeaweedFS S3 | `http://localhost:8333` | `S3_ACCESS_KEY` / `S3_SECRET_KEY` |
 | SeaweedFS master / filer / volume | `9333` / `8080` / `8888` | — |
 | Spark UI | `http://localhost:8081` | — |

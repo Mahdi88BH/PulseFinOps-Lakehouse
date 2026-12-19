@@ -1,9 +1,11 @@
 # Phase 7: Airflow 2.9 (LocalExecutor) + a self-contained Spark submit client.
 #
 # The scheduler/webserver run here, and the DAG shells out to `spark-submit`
-# in local[*] mode with the Iceberg + hadoop-aws jars baked into the image
-# (same versions as spark/Dockerfile.spark), so Airflow does not need the
-# Docker socket. The spark/ app code is bind-mounted at /opt/app/spark.
+# in local[*] mode with the Iceberg + hadoop-aws + Kafka source jars baked
+# into the image (Iceberg/hadoop-aws/AWS SDK versions match
+# spark/Dockerfile.spark; Kafka source jars match the Airflow PySpark
+# version), so Airflow does not need the Docker socket. The spark/ app code
+# is bind-mounted at /opt/app/spark.
 FROM apache/airflow:2.9.3-python3.11
 
 USER root
@@ -14,6 +16,8 @@ ARG AWS_SDK_BUNDLE_VERSION=1.12.262
 ARG SPARK_MINOR=3.5
 ARG SPARK_VERSION=3.5.1
 ARG SCALA_MINOR=2.12
+ARG KAFKA_CLIENTS_VERSION=3.4.1
+ARG COMMONS_POOL2_VERSION=2.11.1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -32,8 +36,16 @@ RUN SPARK_JARS="$(python -c 'import os, pyspark; print(os.path.join(os.path.dirn
       "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-${SPARK_MINOR}_${SCALA_MINOR}/${ICEBERG_VERSION}/iceberg-spark-runtime-${SPARK_MINOR}_${SCALA_MINOR}-${ICEBERG_VERSION}.jar" \
  && curl -fsSL -o "${SPARK_JARS}/hadoop-aws-${HADOOP_AWS_VERSION}.jar" \
       "https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/${HADOOP_AWS_VERSION}/hadoop-aws-${HADOOP_AWS_VERSION}.jar" \
- && curl -fsSL -o "${SPARK_JARS}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar" \
+ && curl -fsSL --retry 5 --retry-delay 2 -o "${SPARK_JARS}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar" \
       "https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/${AWS_SDK_BUNDLE_VERSION}/aws-java-sdk-bundle-${AWS_SDK_BUNDLE_VERSION}.jar" \
+ && curl -fsSL --retry 5 --retry-delay 2 -o "${SPARK_JARS}/spark-sql-kafka-0-10_${SCALA_MINOR}-${SPARK_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/org/apache/spark/spark-sql-kafka-0-10_${SCALA_MINOR}/${SPARK_VERSION}/spark-sql-kafka-0-10_${SCALA_MINOR}-${SPARK_VERSION}.jar" \
+ && curl -fsSL --retry 5 --retry-delay 2 -o "${SPARK_JARS}/spark-token-provider-kafka-0-10_${SCALA_MINOR}-${SPARK_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/org/apache/spark/spark-token-provider-kafka-0-10_${SCALA_MINOR}/${SPARK_VERSION}/spark-token-provider-kafka-0-10_${SCALA_MINOR}-${SPARK_VERSION}.jar" \
+ && curl -fsSL --retry 5 --retry-delay 2 -o "${SPARK_JARS}/kafka-clients-${KAFKA_CLIENTS_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/${KAFKA_CLIENTS_VERSION}/kafka-clients-${KAFKA_CLIENTS_VERSION}.jar" \
+ && curl -fsSL --retry 5 --retry-delay 2 -o "${SPARK_JARS}/commons-pool2-${COMMONS_POOL2_VERSION}.jar" \
+      "https://repo1.maven.org/maven2/org/apache/commons/commons-pool2/${COMMONS_POOL2_VERSION}/commons-pool2-${COMMONS_POOL2_VERSION}.jar" \
  && SPARK_SUBMIT="$(python -c 'import os, pyspark; print(os.path.join(os.path.dirname(pyspark.__file__), "bin", "spark-submit"))')" \
  && USER_BIN="$(python -c 'import os, site; print(os.path.join(site.USER_BASE, "bin"))')" \
  && mkdir -p "${USER_BIN}" \

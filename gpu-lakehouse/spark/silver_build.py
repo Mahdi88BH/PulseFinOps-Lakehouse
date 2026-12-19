@@ -31,6 +31,7 @@ from gpu_spec import parse as parse_gpu_spec
 
 BRONZE_NODES = "lakehouse.bronze.raw_gpu_nodes"
 BRONZE_PODS = "lakehouse.bronze.raw_gpu_pods"
+BRONZE_TABLES = (BRONZE_NODES, BRONZE_PODS)
 DIM_NODES = "lakehouse.silver.dim_nodes"
 DIM_GPU_MODELS = "lakehouse.silver.dim_gpu_models"
 FCT_PODS = "lakehouse.silver.fct_pods"
@@ -133,6 +134,15 @@ NODE_COLS = [
 
 def ensure_tables(spark):
     spark.sql("CREATE NAMESPACE IF NOT EXISTS lakehouse.silver")
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS lakehouse.bronze")
+    missing = [t for t in BRONZE_TABLES if not spark.catalog.tableExists(t)]
+    if missing:
+        raise RuntimeError(
+            "Missing Bronze table(s): "
+            + ", ".join(missing)
+            + ". Run spark/streaming_bronze.py or the Airflow 'bronze' task "
+            "first to create/populate Bronze, then re-run silver_build.py."
+        )
     for ddl in DDL.values():
         spark.sql(ddl)
 

@@ -9,39 +9,24 @@
 #   ./register-connector.sh --print-config  # print the connector JSON only
 #
 # Env overrides: CONNECT_URL (default http://localhost:8083),
-#                CONNECTOR_NAME (default gpu-postgres-connector)
+#                CONNECTOR_JSON_FILE (default debezium/connector.json),
+#                CONNECTOR_NAME (default name from the JSON file)
 set -euo pipefail
 
 CONNECT_URL="${CONNECT_URL:-http://localhost:8083}"
-CONNECTOR_NAME="${CONNECTOR_NAME:-gpu-postgres-connector}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONNECTOR_JSON_FILE="${CONNECTOR_JSON_FILE:-${SCRIPT_DIR}/connector.json}"
 
-read -r -d '' CONNECTOR_JSON <<'JSON' || true
-{
-  "name": "gpu-postgres-connector",
-  "config": {
-    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
-    "tasks.max": "1",
-    "database.hostname": "postgres",
-    "database.port": "5432",
-    "database.user": "debezium",
-    "database.password": "debezium",
-    "database.dbname": "alibaba_db",
-    "topic.prefix": "pgserver",
-    "plugin.name": "pgoutput",
-    "slot.name": "dbz_slot",
-    "publication.name": "dbz_publication",
-    "decimal.handling.mode": "string",
-    "table.include.list": "public.openb_node,public.openb_pod",
-    "snapshot.mode": "initial",
-    "schema.history.internal.kafka.bootstrap.servers": "kafka:29092",
-    "schema.history.internal.kafka.topic": "schemahistory.gpu",
-    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
-    "key.converter.schemas.enable": "false",
-    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
-    "value.converter.schemas.enable": "false"
-  }
-}
-JSON
+if [ ! -f "$CONNECTOR_JSON_FILE" ]; then
+  echo "ERROR: connector JSON not found at ${CONNECTOR_JSON_FILE}" >&2
+  exit 1
+fi
+
+CONNECTOR_JSON="$(cat "$CONNECTOR_JSON_FILE")"
+CONNECTOR_NAME="${CONNECTOR_NAME:-$(
+  printf '%s' "$CONNECTOR_JSON" | python3 -c \
+    'import sys,json; print(json.load(sys.stdin)["name"])'
+)}"
 
 if [ "${1:-}" = "--print-config" ]; then
   printf '%s\n' "$CONNECTOR_JSON"

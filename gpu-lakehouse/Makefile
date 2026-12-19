@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 COMPOSE := docker compose
 
-.PHONY: help up down ps logs tree test lint postgres loader kafka debezium-register seaweedfs buckets spark bronze silver gold dq airflow airflow-trigger thrift thrift-query superset superset-bootstrap streamlit streamlit-screenshots exports opencloud sync-exports verify-opencloud clean
+.PHONY: help up down ps logs tree test lint postgres loader live-loader kafka debezium-register seaweedfs buckets spark bronze silver gold dq airflow airflow-trigger thrift thrift-query superset superset-bootstrap streamlit streamlit-screenshots exports opencloud sync-exports verify-opencloud clean
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -30,7 +30,10 @@ lint: ## Compile-check all Python files
 postgres: ## Phase 1: start Postgres
 	$(COMPOSE) up -d postgres
 
-loader: ## Phase 1: run the CSV loader
+loader: ## Phase 1: run the bulk CSV loader (manual fallback)
+	$(COMPOSE) run --rm loader python /app/scripts/load_all.py
+
+live-loader: ## Phase 11: hydrate Postgres incrementally for live CDC
 	$(COMPOSE) run --rm loader
 
 kafka: ## Phase 2: start Kafka + Debezium

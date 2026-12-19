@@ -12,4 +12,4 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY scripts/ /app/scripts/
 COPY data/ /app/data/
 
-CMD ["python", "/app/scripts/load_all.py"]
+CMD ["python", "/app/scripts/live_stream_loader.py", "--mode", "upsert", "--delay", "0.01", "--mutate-every", "0"]
